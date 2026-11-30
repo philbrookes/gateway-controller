@@ -222,7 +222,7 @@ func (r *ProxyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 // policy whose ProgrammedBy becomes empty reports Programmed=False
 // with reason NotRendered.
 func (r *ProxyReconciler) reconcilePolicyProgrammedBy(ctx context.Context, proxy *proxyv1alpha1.Proxy) error {
-	proxyKey := proxy.Namespace + "/" + proxy.Name
+	proxyKey := client.ObjectKeyFromObject(proxy).String()
 
 	referenced := referencedPolicyKeys(proxy)
 	referencedSet := make(map[types.NamespacedName]bool, len(referenced))
