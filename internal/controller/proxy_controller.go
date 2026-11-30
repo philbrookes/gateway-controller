@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -237,9 +238,13 @@ func (r *ProxyReconciler) reconcilePolicyProgrammedBy(ctx context.Context, proxy
 		return fmt.Errorf("list policies tracking proxy: %w", err)
 	}
 
+	// Each policy's bookkeeping is an independent write; a failure on
+	// one must not block the others. The errors are combined so the
+	// reconcile still retries the failures.
+	var errs []error
 	for nn, state := range renderedPolicies {
 		if err := r.recordProxyOnPolicy(ctx, nn, proxyKey, state); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	for i := range tracked.Items {
@@ -248,10 +253,10 @@ func (r *ProxyReconciler) reconcilePolicyProgrammedBy(ctx context.Context, proxy
 			continue
 		}
 		if err := r.removeProxyFromPolicy(ctx, policy, proxyKey); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // recordProxyOnPolicy adds the proxy key to the policy's ProgrammedBy

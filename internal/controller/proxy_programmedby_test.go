@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -376,6 +378,71 @@ func TestReconcilePolicyProgrammedByRequeuesWhenPolicyWasReplacedAtTheSameGenera
 	got := getProgrammedByTestPolicy(t, ctx, cl, types.NamespacedName{Namespace: "default", Name: "policy-a"})
 	if len(got.Status.ProgrammedBy) != 0 {
 		t.Errorf("programmedBy = %v, want no entry recorded for a replaced policy", got.Status.ProgrammedBy)
+	}
+}
+
+// TestReconcilePolicyProgrammedByContinuesRemainingBookkeeping covers
+// a mutation error on one policy: the remaining additions and removals
+// are independent writes, so they must still be attempted and their
+// results kept, with the errors combined for the retry.
+func TestReconcilePolicyProgrammedByContinuesRemainingBookkeeping(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// policy-a is referenced (an addition) whose patch fails; policy-b
+	// tracks the proxy but is no longer referenced (a removal) whose
+	// patch succeeds.
+	referenced := programmedByTestPolicy("default", 1)
+	dereferenced := &proxyv1alpha1.Policy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "policy-b",
+			Namespace:  "default",
+			Generation: 1,
+			UID:        "policy-b-uid",
+		},
+		Status: proxyv1alpha1.PraxisDefinitionStatus{
+			ProgrammedBy: []string{"default/gw"},
+			Conditions: []metav1.Condition{{
+				Type:               proxyv1alpha1.ConditionTypeProgrammed,
+				Status:             metav1.ConditionTrue,
+				Reason:             "Rendered",
+				ObservedGeneration: 1,
+			}},
+		},
+	}
+
+	scheme := proxyTestScheme(t)
+	cl := proxyTestClientBuilder(scheme).
+		WithObjects(referenced, dereferenced).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string,
+				obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption,
+			) error {
+				if obj.GetName() == "policy-a" {
+					return errors.New("injected patch failure")
+				}
+				return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+			},
+		}).
+		Build()
+	r := &ProxyReconciler{Client: cl, Scheme: scheme}
+
+	proxy := programmedByTestProxy("policy-a")
+	err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedFor(referenced))
+	if err == nil {
+		t.Fatal("reconcile policy programmedBy = nil error, want the collected mutation error")
+	}
+	if !strings.Contains(err.Error(), "policy-a") {
+		t.Errorf("collected error = %v, want it to name the failing policy", err)
+	}
+
+	got := getProgrammedByTestPolicy(t, ctx, cl, types.NamespacedName{Namespace: "default", Name: "policy-b"})
+	if len(got.Status.ProgrammedBy) != 0 {
+		t.Errorf("programmedBy = %v, want the independent removal to have run", got.Status.ProgrammedBy)
+	}
+	cond := apimeta.FindStatusCondition(got.Status.Conditions, proxyv1alpha1.ConditionTypeProgrammed)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "NotRendered" {
+		t.Errorf("programmed condition = %+v, want False/NotRendered after the removal", cond)
 	}
 }
 
