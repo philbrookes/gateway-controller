@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -269,6 +270,73 @@ func TestReconcilePolicyProgrammedByIgnoresPolicyDeletedAfterGet(t *testing.T) {
 	proxy := programmedByTestProxy("policy-a")
 	if err := r.reconcilePolicyProgrammedBy(ctx, proxy); err != nil {
 		t.Fatalf("reconcile policy programmedBy: %v, want no error for a policy deleted after the get", err)
+	}
+}
+
+// TestPolicyStatusPatchConflictsWithConcurrentProgrammedWrite guards
+// the two-writer race on Policy status: the policy controller computes
+// its status patch from a read, and the proxy controller's ProgrammedBy
+// write can land before that patch does. A merge patch replaces the
+// conditions list wholesale, so an unlocked patch computed from the
+// stale read would silently erase the proxy-written Programmed
+// condition. The patch must conflict instead, so the reconcile retries
+// from a fresh read.
+func TestPolicyStatusPatchConflictsWithConcurrentProgrammedWrite(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Seeded as the policy controller previously left it: Accepted
+	// still reflecting an invalid document, so the reconcile below
+	// updates the condition and its patch carries the conditions list.
+	policy := programmedByTestPolicy("default", 1)
+	policy.Spec.Document = "engine_settings:\n  log_level: info\n"
+	policy.Status.Conditions = []metav1.Condition{{
+		Type:               proxyv1alpha1.ConditionTypeAccepted,
+		Status:             metav1.ConditionFalse,
+		Reason:             "InvalidDocument",
+		ObservedGeneration: 1,
+	}}
+
+	scheme := proxyTestScheme(t)
+	// The proxy controller's write is injected between the policy
+	// controller's read and its status patch: the exact interleaving
+	// of the race.
+	injected := false
+	cl := proxyTestClientBuilder(scheme).
+		WithIndex(&proxyv1alpha1.Proxy{}, IndexPolicyRef, extractPolicyRefs).
+		WithObjects(policy).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string,
+				obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption,
+			) error {
+				if !injected {
+					injected = true
+					proxyReconciler := &ProxyReconciler{Client: c, Scheme: scheme}
+					if err := proxyReconciler.recordProxyOnPolicy(ctx,
+						types.NamespacedName{Namespace: "default", Name: policy.Name}, "default/gw"); err != nil {
+						return err
+					}
+				}
+				return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+			},
+		}).
+		Build()
+
+	r := &PolicyReconciler{Client: cl, Scheme: scheme}
+	_, err := r.Reconcile(ctx, ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: "default", Name: policy.Name},
+	})
+
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("reconcile error = %v, want a conflict from the stale status patch", err)
+	}
+
+	got := &proxyv1alpha1.Policy{}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: "default", Name: policy.Name}, got); err != nil {
+		t.Fatalf("get policy: %v", err)
+	}
+	if apimeta.FindStatusCondition(got.Status.Conditions, proxyv1alpha1.ConditionTypeProgrammed) == nil {
+		t.Fatal("programmed condition wiped by the policy controller's stale status patch")
 	}
 }
 

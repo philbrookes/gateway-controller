@@ -44,7 +44,14 @@ func (r *PolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err := r.Get(ctx, req.NamespacedName, &policy); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	patch := client.MergeFrom(policy.DeepCopy())
+	// Policy status has two writers: this controller owns Accepted,
+	// EffectiveRevision and UsedBy, while the proxy controller writes
+	// ProgrammedBy and the Programmed condition. A merge patch
+	// replaces the conditions list wholesale, so a patch computed from
+	// a read that predates the other writer's write would erase its
+	// condition. The optimistic lock turns that into a conflict the
+	// workqueue retries from a fresh read.
+	patch := client.MergeFromWithOptions(policy.DeepCopy(), client.MergeFromWithOptimisticLock{})
 
 	log.V(1).Info("reconciling policy")
 
