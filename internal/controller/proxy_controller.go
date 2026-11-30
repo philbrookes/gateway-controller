@@ -972,15 +972,34 @@ func (r *ProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
 		Watches(&proxyv1alpha1.Policy{}, &handler.Funcs{
+			CreateFunc: r.enqueuePolicyCreateProxies,
 			UpdateFunc: r.enqueuePolicyUpdateProxies,
 		}).
 		Complete(r)
 }
 
+// enqueuePolicyCreateProxies maps a Policy create event to the
+// proxies referencing the policy. A deleted and recreated policy is
+// replaced, not updated: the replacement is announced only by a
+// create event, so referencing proxies must be enqueued to render
+// the new incarnation's document and record its UID. The same
+// mapping picks up proxies referencing a policy that did not exist
+// when they last rendered.
+func (r *ProxyReconciler) enqueuePolicyCreateProxies(ctx context.Context, e event.CreateEvent, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	policy, ok := e.Object.(*proxyv1alpha1.Policy)
+	if !ok {
+		return
+	}
+	for _, req := range r.referencingProxies(ctx, policy) {
+		queue.Add(req)
+	}
+}
+
 // enqueuePolicyUpdateProxies maps a Policy update event to the proxies
-// that must reconcile because of it. Create and delete events are not
-// mapped: a new policy has no ProgrammedBy membership to compare, and
-// a deleted policy's entries are gone with it.
+// that must reconcile because of it. Delete events are not mapped: a
+// deleted policy's tracking entries are gone with it, and a
+// replacement is announced by a create event, which is mapped
+// separately.
 func (r *ProxyReconciler) enqueuePolicyUpdateProxies(ctx context.Context, e event.UpdateEvent, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 	oldPolicy, oldOK := e.ObjectOld.(*proxyv1alpha1.Policy)
 	newPolicy, newOK := e.ObjectNew.(*proxyv1alpha1.Policy)

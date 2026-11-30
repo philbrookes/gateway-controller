@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -202,6 +203,64 @@ var _ = Describe("Proxy ProgrammedBy tracking", func() {
 			gom.Expect(cond).NotTo(BeNil())
 			gom.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
 			gom.Expect(cond.Reason).To(Equal("NotRendered"))
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+	})
+
+	It("should re-render a policy that is deleted and recreated", func(ctx context.Context) {
+		policy := &proxyv1alpha1.Policy{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "recreated-policy-",
+				Namespace:    "default",
+			},
+			Spec: proxyv1alpha1.PolicySpec{
+				Document: "engine_settings:\n  log_level: info\n",
+			},
+		}
+		createPolicy(ctx, policy)
+
+		proxy := proxyReferencingPolicy("recreated", policy.Name)
+		createProxy(ctx, proxy)
+
+		Eventually(func(gom Gomega, ctx context.Context) {
+			_, tracked, cond := getProgrammedByPolicy(ctx, policy)
+			gom.Expect(tracked).To(ConsistOf(proxy.Namespace + "/" + proxy.Name))
+			gom.Expect(cond).NotTo(BeNil())
+			gom.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+
+		// Settle everything the tracking write set in motion: the
+		// watch reacts to the write by enqueueing the proxy again,
+		// and that reconcile must drain before the policy is
+		// replaced, or an in-flight reconcile would mask a missing
+		// create-event trigger.
+		fresh := &proxyv1alpha1.Policy{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(policy), fresh)).To(Succeed())
+		waitForCache(ctx, fresh)
+		time.Sleep(time.Second)
+
+		// Deleting and recreating the policy replaces its UID. The
+		// replacement is announced only by a create event: without
+		// mapping it, the proxy keeps the deleted incarnation rendered
+		// and never records itself on the replacement.
+		Expect(k8sClient.Delete(ctx, policy)).To(Succeed())
+		recreated := &proxyv1alpha1.Policy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      policy.Name,
+				Namespace: policy.Namespace,
+			},
+			Spec: proxyv1alpha1.PolicySpec{
+				Document: "engine_settings:\n  log_level: debug\n",
+			},
+		}
+		createPolicy(ctx, recreated)
+
+		Eventually(func(gom Gomega, ctx context.Context) {
+			got, tracked, cond := getProgrammedByPolicy(ctx, recreated)
+			gom.Expect(tracked).To(ConsistOf(proxy.Namespace + "/" + proxy.Name))
+			gom.Expect(cond).NotTo(BeNil())
+			gom.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			gom.Expect(cond.Reason).To(Equal("Rendered"))
+			gom.Expect(cond.ObservedGeneration).To(Equal(got.Generation))
 		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
 	})
 
