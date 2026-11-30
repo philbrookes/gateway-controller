@@ -56,7 +56,6 @@ func programmedByTestReconciler(t *testing.T, objects ...client.Object) (*ProxyR
 	t.Helper()
 	scheme := proxyTestScheme(t)
 	cl := proxyTestClientBuilder(scheme).
-		WithStatusSubresource(&proxyv1alpha1.Policy{}).
 		WithObjects(objects...).
 		Build()
 	return &ProxyReconciler{Client: cl, Scheme: scheme}, cl
@@ -227,7 +226,6 @@ func policyDeletedMidReconcile(t *testing.T, objects ...client.Object) *ProxyRec
 	t.Helper()
 	scheme := proxyTestScheme(t)
 	cl := proxyTestClientBuilder(scheme).
-		WithStatusSubresource(&proxyv1alpha1.Policy{}).
 		WithObjects(objects...).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string,

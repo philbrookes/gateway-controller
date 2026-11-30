@@ -37,12 +37,16 @@ func proxyTestScheme(t *testing.T) *runtime.Scheme {
 }
 
 // proxyTestClientBuilder returns a fake client builder carrying the
-// field indexes the proxy reconciler lists against, so tests that run
-// a full Reconcile see the same index set as the manager.
+// field indexes and status subresources the proxy reconcile path
+// exercises, so tests that run a full Reconcile see the same
+// semantics as the manager: without the Policy status subresource,
+// the fake client silently applies status patches to the whole
+// object, hiding writes that would touch spec through status.
 func proxyTestClientBuilder(scheme *runtime.Scheme) *fake.ClientBuilder {
 	return fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithIndex(&proxyv1alpha1.Policy{}, IndexProgrammedBy, extractProgrammedBy)
+		WithIndex(&proxyv1alpha1.Policy{}, IndexProgrammedBy, extractProgrammedBy).
+		WithStatusSubresource(&proxyv1alpha1.Policy{})
 }
 
 func guardTestProxy() *proxyv1alpha1.Proxy {
