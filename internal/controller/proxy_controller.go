@@ -18,10 +18,14 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	proxyv1alpha1 "github.com/praxis-proxy/gateway-controller/api/proxy/v1alpha1"
 )
@@ -967,5 +971,100 @@ func (r *ProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.ConfigMap{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
+		Watches(&proxyv1alpha1.Policy{}, &handler.Funcs{
+			UpdateFunc: r.enqueuePolicyUpdateProxies,
+		}).
 		Complete(r)
+}
+
+// enqueuePolicyUpdateProxies maps a Policy update event to the proxies
+// that must reconcile because of it. Create and delete events are not
+// mapped: a new policy has no ProgrammedBy membership to compare, and
+// a deleted policy's entries are gone with it.
+func (r *ProxyReconciler) enqueuePolicyUpdateProxies(ctx context.Context, e event.UpdateEvent, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	oldPolicy, oldOK := e.ObjectOld.(*proxyv1alpha1.Policy)
+	newPolicy, newOK := e.ObjectNew.(*proxyv1alpha1.Policy)
+	if !oldOK || !newOK {
+		return
+	}
+	for _, req := range r.mapPolicyUpdateToProxies(ctx, oldPolicy, newPolicy) {
+		queue.Add(req)
+	}
+}
+
+// mapPolicyUpdateToProxies returns the proxies to reconcile for a
+// policy update:
+//
+//   - A spec change (generation bump) enqueues every proxy that
+//     currently references the policy, so their renders pick up the
+//     new document.
+//   - A ProgrammedBy membership change enqueues only the proxies whose
+//     membership changed. The bookkeeping lists tracked policies
+//     through the cache, so a tracking write can land after the
+//     reconciling proxy has already missed it; the delayed observation
+//     of that write re-enqueues the proxy to clean up after itself.
+//   - Unrelated status changes enqueue nothing.
+func (r *ProxyReconciler) mapPolicyUpdateToProxies(ctx context.Context, oldPolicy, newPolicy *proxyv1alpha1.Policy) []reconcile.Request {
+	if newPolicy.Generation != oldPolicy.Generation {
+		policyKey := client.ObjectKeyFromObject(newPolicy).String()
+		var proxies proxyv1alpha1.ProxyList
+		if err := r.List(ctx, &proxies, client.MatchingFields{IndexPolicyRef: policyKey}); err != nil {
+			log.FromContext(ctx).Error(err, "list proxies referencing policy", "policy", policyKey)
+			return nil
+		}
+		requests := make([]reconcile.Request, 0, len(proxies.Items))
+		for i := range proxies.Items {
+			requests = append(requests, reconcile.Request{
+				NamespacedName: types.NamespacedName{
+					Namespace: proxies.Items[i].Namespace,
+					Name:      proxies.Items[i].Name,
+				},
+			})
+		}
+		return requests
+	}
+
+	var requests []reconcile.Request
+	for _, key := range programmedByDifference(oldPolicy.Status.ProgrammedBy, newPolicy.Status.ProgrammedBy) {
+		if nn, ok := parseProxyKey(key); ok {
+			requests = append(requests, reconcile.Request{NamespacedName: nn})
+		}
+	}
+	return requests
+}
+
+// programmedByDifference returns the entries whose membership differs
+// between two ProgrammedBy lists.
+func programmedByDifference(oldEntries, newEntries []string) []string {
+	inOld := make(map[string]bool, len(oldEntries))
+	for _, entry := range oldEntries {
+		inOld[entry] = true
+	}
+	inNew := make(map[string]bool, len(newEntries))
+	for _, entry := range newEntries {
+		inNew[entry] = true
+	}
+	var diff []string
+	for _, entry := range oldEntries {
+		if !inNew[entry] {
+			diff = append(diff, entry)
+		}
+	}
+	for _, entry := range newEntries {
+		if !inOld[entry] {
+			diff = append(diff, entry)
+		}
+	}
+	return diff
+}
+
+// parseProxyKey splits a "{namespace}/{name}" ProgrammedBy entry.
+// Status is user-writable, so malformed entries are skipped rather
+// than enqueued.
+func parseProxyKey(key string) (types.NamespacedName, bool) {
+	namespace, name, found := strings.Cut(key, "/")
+	if !found || namespace == "" || name == "" || strings.Contains(name, "/") {
+		return types.NamespacedName{}, false
+	}
+	return types.NamespacedName{Namespace: namespace, Name: name}, true
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -538,5 +539,244 @@ func TestReconcilePolicyProgrammedByTracksCrossNamespacePolicy(t *testing.T) {
 	got := getProgrammedByTestPolicy(t, ctx, cl, types.NamespacedName{Namespace: "other", Name: "policy-a"})
 	if want := []string{"default/gw"}; !reflect.DeepEqual(got.Status.ProgrammedBy, want) {
 		t.Errorf("programmedBy = %v, want %v", got.Status.ProgrammedBy, want)
+	}
+}
+
+// proxyReferencingTestPolicy returns a proxy fixture with the given
+// identity whose filter chain references policy-a in the proxy's own
+// namespace.
+func proxyReferencingTestPolicy(namespace, name string) *proxyv1alpha1.Proxy {
+	proxy := guardTestProxy()
+	proxy.Namespace = namespace
+	proxy.Name = name
+	proxy.Spec.FilterChains[0].Filters = []proxyv1alpha1.PraxisFilterEntry{{
+		Name: "policy",
+		Ref: &proxyv1alpha1.PraxisFilterReference{
+			Group: proxyv1alpha1.PraxisGroup,
+			Kind:  proxyv1alpha1.PolicyKind,
+			Name:  "policy-a",
+		},
+	}}
+	return proxy
+}
+
+func TestMapPolicyUpdateToProxies(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// A proxy in another namespace referencing default/policy-a.
+	crossNamespaceProxy := proxyReferencingTestPolicy("other", "cross")
+	crossNamespaceProxy.Spec.FilterChains[0].Filters[0].Ref.Namespace = "default"
+
+	// A proxy with no policy reference at all.
+	bystander := guardTestProxy()
+	bystander.Name = "bystander"
+
+	tests := []struct {
+		name        string
+		seed        []client.Object
+		oldPolicy   *proxyv1alpha1.Policy
+		newPolicy   *proxyv1alpha1.Policy
+		wantProxies []types.NamespacedName
+	}{
+		{
+			name: "spec change enqueues every referencing proxy",
+			seed: []client.Object{
+				proxyReferencingTestPolicy("default", "gw"),
+				crossNamespaceProxy,
+				bystander,
+			},
+			oldPolicy: programmedByTestPolicy("default", 1),
+			newPolicy: programmedByTestPolicy("default", 2),
+			wantProxies: []types.NamespacedName{
+				{Namespace: "default", Name: "gw"},
+				{Namespace: "other", Name: "cross"},
+			},
+		},
+		{
+			name:        "spec change with no referencing proxies enqueues nothing",
+			seed:        []client.Object{bystander},
+			oldPolicy:   programmedByTestPolicy("default", 1),
+			newPolicy:   programmedByTestPolicy("default", 2),
+			wantProxies: nil,
+		},
+		{
+			name:        "membership gain enqueues the added proxy",
+			oldPolicy:   programmedByTestPolicy("default", 1),
+			newPolicy:   programmedByTestPolicy("default", 1, "default/gw"),
+			wantProxies: []types.NamespacedName{{Namespace: "default", Name: "gw"}},
+		},
+		{
+			name:        "membership loss enqueues the removed proxy",
+			oldPolicy:   programmedByTestPolicy("default", 1, "default/gw"),
+			newPolicy:   programmedByTestPolicy("default", 1),
+			wantProxies: []types.NamespacedName{{Namespace: "default", Name: "gw"}},
+		},
+		{
+			name:      "membership change enqueues only the changed proxies",
+			oldPolicy: programmedByTestPolicy("default", 1, "default/old", "default/shared"),
+			newPolicy: programmedByTestPolicy("default", 1, "default/shared", "default/new"),
+			wantProxies: []types.NamespacedName{
+				{Namespace: "default", Name: "new"},
+				{Namespace: "default", Name: "old"},
+			},
+		},
+		{
+			name: "unrelated status change enqueues nothing",
+			oldPolicy: func() *proxyv1alpha1.Policy {
+				policy := programmedByTestPolicy("default", 1, "default/gw")
+				policy.Status.Conditions = []metav1.Condition{{
+					Type:               proxyv1alpha1.ConditionTypeAccepted,
+					Status:             metav1.ConditionFalse,
+					Reason:             "InvalidDocument",
+					ObservedGeneration: 1,
+				}}
+				return policy
+			}(),
+			newPolicy: func() *proxyv1alpha1.Policy {
+				policy := programmedByTestPolicy("default", 1, "default/gw")
+				policy.Status.Conditions = []metav1.Condition{{
+					Type:               proxyv1alpha1.ConditionTypeAccepted,
+					Status:             metav1.ConditionTrue,
+					Reason:             "Rendered",
+					ObservedGeneration: 1,
+				}}
+				return policy
+			}(),
+			wantProxies: nil,
+		},
+		{
+			name:        "malformed membership entry is skipped",
+			oldPolicy:   programmedByTestPolicy("default", 1),
+			newPolicy:   programmedByTestPolicy("default", 1, "garbage", "default/gw"),
+			wantProxies: []types.NamespacedName{{Namespace: "default", Name: "gw"}},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			scheme := proxyTestScheme(t)
+			cl := proxyTestClientBuilder(scheme).
+				WithIndex(&proxyv1alpha1.Proxy{}, IndexPolicyRef, extractPolicyRefs).
+				WithObjects(test.seed...).
+				Build()
+			r := &ProxyReconciler{Client: cl, Scheme: scheme}
+
+			got := r.mapPolicyUpdateToProxies(ctx, test.oldPolicy, test.newPolicy)
+			var gotProxies []types.NamespacedName
+			for _, req := range got {
+				gotProxies = append(gotProxies, req.NamespacedName)
+			}
+			slices.SortFunc(gotProxies, func(a, b types.NamespacedName) int {
+				if c := strings.Compare(a.Namespace, b.Namespace); c != 0 {
+					return c
+				}
+				return strings.Compare(a.Name, b.Name)
+			})
+			if !reflect.DeepEqual(gotProxies, test.wantProxies) {
+				t.Errorf("proxies = %v, want %v", gotProxies, test.wantProxies)
+			}
+		})
+	}
+}
+
+func TestProgrammedByDifference(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		oldEntries  []string
+		newEntries  []string
+		wantEntries []string
+	}{
+		{
+			name:        "identical lists have no difference",
+			oldEntries:  []string{"default/gw", "other/gw"},
+			newEntries:  []string{"other/gw", "default/gw"},
+			wantEntries: nil,
+		},
+		{
+			name:        "added entries are reported",
+			oldEntries:  nil,
+			newEntries:  []string{"default/gw"},
+			wantEntries: []string{"default/gw"},
+		},
+		{
+			name:        "removed entries are reported",
+			oldEntries:  []string{"default/gw"},
+			newEntries:  nil,
+			wantEntries: []string{"default/gw"},
+		},
+		{
+			name:        "shared entries are excluded",
+			oldEntries:  []string{"default/old", "default/shared"},
+			newEntries:  []string{"default/shared", "default/new"},
+			wantEntries: []string{"default/old", "default/new"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := programmedByDifference(test.oldEntries, test.newEntries)
+			if !reflect.DeepEqual(got, test.wantEntries) {
+				t.Errorf("entries = %v, want %v", got, test.wantEntries)
+			}
+		})
+	}
+}
+
+func TestParseProxyKey(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		key     string
+		wantKey types.NamespacedName
+		wantOK  bool
+	}{
+		{
+			name:    "splits namespace and name",
+			key:     "default/gw",
+			wantKey: types.NamespacedName{Namespace: "default", Name: "gw"},
+			wantOK:  true,
+		},
+		{
+			name:   "missing separator",
+			key:    "gw",
+			wantOK: false,
+		},
+		{
+			name:   "empty namespace",
+			key:    "/gw",
+			wantOK: false,
+		},
+		{
+			name:   "empty name",
+			key:    "default/",
+			wantOK: false,
+		},
+		{
+			name:   "extra separators",
+			key:    "default/gw/extra",
+			wantOK: false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			gotKey, gotOK := parseProxyKey(test.key)
+			if gotOK != test.wantOK {
+				t.Errorf("ok = %v, want %v", gotOK, test.wantOK)
+			}
+			if !reflect.DeepEqual(gotKey, test.wantKey) {
+				t.Errorf("key = %v, want %v", gotKey, test.wantKey)
+			}
+		})
 	}
 }

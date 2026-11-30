@@ -163,6 +163,48 @@ var _ = Describe("Proxy ProgrammedBy tracking", func() {
 		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
 	})
 
+	It("should clean up a tracking entry that appears after the proxy reconciled", func(ctx context.Context) {
+		policy := &proxyv1alpha1.Policy{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "delayed-policy-",
+				Namespace:    "default",
+			},
+			Spec: proxyv1alpha1.PolicySpec{
+				Document: "engine_settings:\n  log_level: info\n",
+			},
+		}
+		createPolicy(ctx, policy)
+
+		// The proxy's spec never references the policy, so its own
+		// reconciles have nothing to say about it. A tracking entry
+		// landing after those reconciles models the delayed cache
+		// observation of a previous reconcile's write: the removal
+		// lookup missed it, and only the policy watch can bring the
+		// proxy back to clean it up.
+		proxy := validProxy("delayed")
+		createProxy(ctx, proxy)
+
+		Eventually(func(gom Gomega, ctx context.Context) {
+			cond := acceptedCondition(ctx, proxy)
+			gom.Expect(cond).NotTo(BeNil())
+			gom.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+
+		got := &proxyv1alpha1.Policy{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(policy), got)).To(Succeed())
+		patch := client.MergeFrom(got.DeepCopy())
+		got.Status.ProgrammedBy = []string{proxy.Namespace + "/" + proxy.Name}
+		Expect(k8sClient.Status().Patch(ctx, got, patch)).To(Succeed())
+
+		Eventually(func(gom Gomega, ctx context.Context) {
+			_, tracked, cond := getProgrammedByPolicy(ctx, policy)
+			gom.Expect(tracked).To(BeEmpty())
+			gom.Expect(cond).NotTo(BeNil())
+			gom.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			gom.Expect(cond.Reason).To(Equal("NotRendered"))
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+	})
+
 	It("should track policies referenced across namespaces", func(ctx context.Context) {
 		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "programmedby-"}}
 		Expect(k8sClient.Create(ctx, ns)).To(Succeed())
