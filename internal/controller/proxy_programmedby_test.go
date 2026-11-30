@@ -53,6 +53,12 @@ func programmedByTestProxy(policyNames ...string) *proxyv1alpha1.Proxy {
 	return proxy
 }
 
+// renderedGenerations builds the policy-generation map a render
+// produces for one referenced policy.
+func renderedGenerations(namespace, name string, generation int64) map[types.NamespacedName]int64 {
+	return map[types.NamespacedName]int64{{Namespace: namespace, Name: name}: generation}
+}
+
 func programmedByTestReconciler(t *testing.T, objects ...client.Object) (*ProxyReconciler, client.Client) {
 	t.Helper()
 	scheme := proxyTestScheme(t)
@@ -79,7 +85,7 @@ func TestReconcilePolicyProgrammedByAddsProxyToReferencedPolicy(t *testing.T) {
 	proxy := programmedByTestProxy("policy-a")
 	r, cl := programmedByTestReconciler(t, policy)
 
-	if err := r.reconcilePolicyProgrammedBy(ctx, proxy); err != nil {
+	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedGenerations("default", "policy-a", 1)); err != nil {
 		t.Fatalf("reconcile policy programmedBy: %v", err)
 	}
 
@@ -112,7 +118,7 @@ func TestReconcilePolicyProgrammedByIsIdempotentWhenAlreadyTracked(t *testing.T)
 
 	before := getProgrammedByTestPolicy(t, ctx, cl, types.NamespacedName{Namespace: "default", Name: "policy-a"})
 
-	if err := r.reconcilePolicyProgrammedBy(ctx, proxy); err != nil {
+	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedGenerations("default", "policy-a", 3)); err != nil {
 		t.Fatalf("reconcile policy programmedBy: %v", err)
 	}
 
@@ -142,7 +148,7 @@ func TestReconcilePolicyProgrammedByRefreshesConditionOnPolicyGenerationChange(t
 	proxy := programmedByTestProxy("policy-a")
 	r, cl := programmedByTestReconciler(t, policy)
 
-	if err := r.reconcilePolicyProgrammedBy(ctx, proxy); err != nil {
+	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedGenerations("default", "policy-a", 2)); err != nil {
 		t.Fatalf("reconcile policy programmedBy: %v", err)
 	}
 
@@ -165,7 +171,7 @@ func TestReconcilePolicyProgrammedByRemovesDereferencedProxy(t *testing.T) {
 	proxy := programmedByTestProxy()
 	r, cl := programmedByTestReconciler(t, policy)
 
-	if err := r.reconcilePolicyProgrammedBy(ctx, proxy); err != nil {
+	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, nil); err != nil {
 		t.Fatalf("reconcile policy programmedBy: %v", err)
 	}
 
@@ -193,7 +199,7 @@ func TestReconcilePolicyProgrammedByKeepsConditionWhileAnotherProxyTracks(t *tes
 	proxy := programmedByTestProxy()
 	r, cl := programmedByTestReconciler(t, policy)
 
-	if err := r.reconcilePolicyProgrammedBy(ctx, proxy); err != nil {
+	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, nil); err != nil {
 		t.Fatalf("reconcile policy programmedBy: %v", err)
 	}
 
@@ -214,7 +220,7 @@ func TestReconcilePolicyProgrammedByIgnoresMissingPolicy(t *testing.T) {
 	proxy := programmedByTestProxy("deleted-policy")
 	r, _ := programmedByTestReconciler(t)
 
-	if err := r.reconcilePolicyProgrammedBy(ctx, proxy); err != nil {
+	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedGenerations("default", "deleted-policy", 1)); err != nil {
 		t.Fatalf("reconcile policy programmedBy: %v, want no error for missing policy", err)
 	}
 }
@@ -252,7 +258,7 @@ func TestReconcilePolicyProgrammedByIgnoresPolicyDeletedAfterList(t *testing.T) 
 	r := policyDeletedMidReconcile(t, policy)
 
 	proxy := programmedByTestProxy()
-	if err := r.reconcilePolicyProgrammedBy(ctx, proxy); err != nil {
+	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, nil); err != nil {
 		t.Fatalf("reconcile policy programmedBy: %v, want no error for a policy deleted after the list", err)
 	}
 }
@@ -268,8 +274,66 @@ func TestReconcilePolicyProgrammedByIgnoresPolicyDeletedAfterGet(t *testing.T) {
 	r := policyDeletedMidReconcile(t, policy)
 
 	proxy := programmedByTestProxy("policy-a")
-	if err := r.reconcilePolicyProgrammedBy(ctx, proxy); err != nil {
+	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedGenerations("default", "policy-a", 1)); err != nil {
 		t.Fatalf("reconcile policy programmedBy: %v, want no error for a policy deleted after the get", err)
+	}
+}
+
+// TestReconcilePolicyProgrammedByReportsTheRenderedGeneration guards
+// the intra-reconcile cache race: the render consumed generation N
+// while the policy has since advanced to N+1 in the cache. The
+// Programmed condition must report the generation the render consumed
+// — the one whose document the published configuration contains — not
+// the policy's current generation, so status never claims an
+// unrendered generation.
+func TestReconcilePolicyProgrammedByReportsTheRenderedGeneration(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// The policy advanced to generation 2 after the render read
+	// generation 1.
+	policy := programmedByTestPolicy("default", 2)
+	proxy := programmedByTestProxy("policy-a")
+	r, cl := programmedByTestReconciler(t, policy)
+
+	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedGenerations("default", "policy-a", 1)); err != nil {
+		t.Fatalf("reconcile policy programmedBy: %v", err)
+	}
+
+	got := getProgrammedByTestPolicy(t, ctx, cl, types.NamespacedName{Namespace: "default", Name: "policy-a"})
+	cond := apimeta.FindStatusCondition(got.Status.Conditions, proxyv1alpha1.ConditionTypeProgrammed)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != "Rendered" {
+		t.Errorf("programmed condition = %+v, want True/Rendered", cond)
+	}
+	if cond != nil && cond.ObservedGeneration != 1 {
+		t.Errorf("programmed condition observedGeneration = %d, want 1 (the rendered generation, not the current 2)",
+			cond.ObservedGeneration)
+	}
+}
+
+// TestReconcilePolicyProgrammedByRequeuesWhenPolicyWasReplaced covers
+// the policy being deleted and recreated between the render and the
+// tracking write: the rendered document belongs to the previous
+// incarnation, and no generation of the current object is rendered, so
+// the bookkeeping must fail and let the reconcile rerun the render.
+func TestReconcilePolicyProgrammedByRequeuesWhenPolicyWasReplaced(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// The render consumed generation 2 of the previous incarnation;
+	// the current object is a fresh generation 1.
+	policy := programmedByTestPolicy("default", 1)
+	proxy := programmedByTestProxy("policy-a")
+	r, cl := programmedByTestReconciler(t, policy)
+
+	err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedGenerations("default", "policy-a", 2))
+	if err == nil {
+		t.Fatal("reconcile policy programmedBy = nil error, want an error requeueing the replaced policy")
+	}
+
+	got := getProgrammedByTestPolicy(t, ctx, cl, types.NamespacedName{Namespace: "default", Name: "policy-a"})
+	if len(got.Status.ProgrammedBy) != 0 {
+		t.Errorf("programmedBy = %v, want no entry recorded for a replaced policy", got.Status.ProgrammedBy)
 	}
 }
 
@@ -313,7 +377,8 @@ func TestPolicyStatusPatchConflictsWithConcurrentProgrammedWrite(t *testing.T) {
 					injected = true
 					proxyReconciler := &ProxyReconciler{Client: c, Scheme: scheme}
 					if err := proxyReconciler.recordProxyOnPolicy(ctx,
-						types.NamespacedName{Namespace: "default", Name: policy.Name}, "default/gw"); err != nil {
+						types.NamespacedName{Namespace: "default", Name: policy.Name}, "default/gw",
+						policy.Generation); err != nil {
 						return err
 					}
 				}
@@ -357,7 +422,7 @@ func TestReconcilePolicyProgrammedByTracksCrossNamespacePolicy(t *testing.T) {
 	}}
 	r, cl := programmedByTestReconciler(t, policy)
 
-	if err := r.reconcilePolicyProgrammedBy(ctx, proxy); err != nil {
+	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedGenerations("other", "policy-a", 1)); err != nil {
 		t.Fatalf("reconcile policy programmedBy: %v", err)
 	}
 

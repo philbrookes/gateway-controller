@@ -207,7 +207,7 @@ func (r *ProxyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	// ProgrammedBy bookkeeping follows the proxy's own status: the
 	// publication it records is already persisted, so a failure here
 	// only delays the policy status update until the retry.
-	if err := r.reconcilePolicyProgrammedBy(ctx, &proxy); err != nil {
+	if err := r.reconcilePolicyProgrammedBy(ctx, &proxy, rendered.PolicyGenerations); err != nil {
 		return ctrl.Result{}, fmt.Errorf("reconcile policy programmedBy: %w", err)
 	}
 
@@ -215,18 +215,18 @@ func (r *ProxyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 }
 
 // reconcilePolicyProgrammedBy records this proxy on the status of the
-// policies its published configuration renders: each referenced policy
-// gains the "{namespace}/{name}" of the proxy in ProgrammedBy and a
-// Programmed=True condition. Policies that still list this proxy in
-// ProgrammedBy but are no longer referenced lose the entry, and a
-// policy whose ProgrammedBy becomes empty reports Programmed=False
-// with reason NotRendered.
-func (r *ProxyReconciler) reconcilePolicyProgrammedBy(ctx context.Context, proxy *proxyv1alpha1.Proxy) error {
+// policies its published configuration renders: each policy the render
+// resolved gains the "{namespace}/{name}" of the proxy in ProgrammedBy
+// and a Programmed=True condition reporting the generation the render
+// consumed. Policies that still list this proxy in ProgrammedBy but
+// are no longer referenced lose the entry, and a policy whose
+// ProgrammedBy becomes empty reports Programmed=False with reason
+// NotRendered.
+func (r *ProxyReconciler) reconcilePolicyProgrammedBy(ctx context.Context, proxy *proxyv1alpha1.Proxy, renderedGenerations map[types.NamespacedName]int64) error {
 	proxyKey := client.ObjectKeyFromObject(proxy).String()
 
-	referenced := referencedPolicyKeys(proxy)
-	referencedSet := make(map[types.NamespacedName]bool, len(referenced))
-	for _, nn := range referenced {
+	referencedSet := make(map[types.NamespacedName]bool, len(renderedGenerations))
+	for nn := range renderedGenerations {
 		referencedSet[nn] = true
 	}
 
@@ -237,8 +237,8 @@ func (r *ProxyReconciler) reconcilePolicyProgrammedBy(ctx context.Context, proxy
 		return fmt.Errorf("list policies tracking proxy: %w", err)
 	}
 
-	for _, nn := range referenced {
-		if err := r.recordProxyOnPolicy(ctx, nn, proxyKey); err != nil {
+	for nn, generation := range renderedGenerations {
+		if err := r.recordProxyOnPolicy(ctx, nn, proxyKey, generation); err != nil {
 			return err
 		}
 	}
@@ -255,11 +255,11 @@ func (r *ProxyReconciler) reconcilePolicyProgrammedBy(ctx context.Context, proxy
 }
 
 // recordProxyOnPolicy adds the proxy key to the policy's ProgrammedBy
-// and sets its Programmed condition, unless the status already
-// reflects this policy generation — the render that just ran resolved
-// the current spec. A policy missing from the cluster was deleted
-// after rendering resolved it, so there is nothing to record.
-func (r *ProxyReconciler) recordProxyOnPolicy(ctx context.Context, nn types.NamespacedName, proxyKey string) error {
+// and sets its Programmed condition, unless the status already reports
+// the generation the render consumed. A policy missing from the
+// cluster was deleted after rendering resolved it, so there is nothing
+// to record.
+func (r *ProxyReconciler) recordProxyOnPolicy(ctx context.Context, nn types.NamespacedName, proxyKey string, renderedGeneration int64) error {
 	policy := &proxyv1alpha1.Policy{}
 	if err := r.Get(ctx, nn, policy); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -268,10 +268,21 @@ func (r *ProxyReconciler) recordProxyOnPolicy(ctx context.Context, nn types.Name
 		return fmt.Errorf("get policy %s: %w", nn, err)
 	}
 
+	// A current generation older than the rendered one means the
+	// policy was deleted and recreated between the render and this
+	// write: the rendered document belongs to the previous
+	// incarnation, and no generation of the current object is
+	// rendered. Fail so the reconcile reruns the render against the
+	// new object instead of recording an unrenderable claim.
+	if policy.Generation < renderedGeneration {
+		return fmt.Errorf("policy %s was replaced during the reconcile: rendered generation %d, current generation %d",
+			nn, renderedGeneration, policy.Generation)
+	}
+
 	tracked := slices.Contains(policy.Status.ProgrammedBy, proxyKey)
 	cond := apimeta.FindStatusCondition(policy.Status.Conditions, proxyv1alpha1.ConditionTypeProgrammed)
 	if tracked && cond != nil && cond.Status == metav1.ConditionTrue &&
-		cond.ObservedGeneration == policy.Generation {
+		cond.ObservedGeneration == renderedGeneration {
 		return nil
 	}
 
@@ -280,9 +291,14 @@ func (r *ProxyReconciler) recordProxyOnPolicy(ctx context.Context, nn types.Name
 		policy.Status.ProgrammedBy = append(policy.Status.ProgrammedBy, proxyKey)
 		slices.Sort(policy.Status.ProgrammedBy)
 	}
+	// The condition reports the generation the render consumed — the
+	// generation whose document the published configuration contains —
+	// never the policy's current generation: the render and this write
+	// read the cache at different times, and a policy edit in between
+	// must not make status claim an unrendered generation.
 	setCondition(&policy.Status.Conditions, proxyv1alpha1.ConditionTypeProgrammed,
 		metav1.ConditionTrue, "Rendered",
-		"Policy is rendered into published proxy configurations", policy.Generation)
+		"Policy is rendered into published proxy configurations", renderedGeneration)
 	if err := r.Status().Patch(ctx, policy, patch); err != nil {
 		// The Get read the cache, so the policy can be deleted before
 		// the patch lands; a missing policy has nothing to record on.
