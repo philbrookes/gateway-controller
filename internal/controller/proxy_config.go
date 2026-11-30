@@ -302,19 +302,33 @@ type renderedConfig struct {
 	// (#19 and #20), which build on this collection.
 	PolicyDocuments map[string]string
 
-	// PolicyGenerations records the generation of each Policy the
-	// render consumed, keyed by policy identity. ProgrammedBy
-	// bookkeeping reports these generations — not the policy's current
-	// generation — so status never claims a generation the published
-	// configuration did not render.
-	PolicyGenerations map[types.NamespacedName]int64
+	// RenderedPolicies records the render state of each Policy the
+	// render consumed, keyed by policy identity: the generation whose
+	// document the rendered configuration contains, and the UID of the
+	// object it was read from. ProgrammedBy bookkeeping reports these
+	// generations — not the policy's current generation — so status
+	// never claims a generation the published configuration did not
+	// render, and detects a policy replaced between the render and the
+	// bookkeeping write by its UID.
+	RenderedPolicies map[types.NamespacedName]renderedPolicy
+}
+
+// renderedPolicy is the state of one Policy as a render consumed it.
+type renderedPolicy struct {
+	// Generation is the policy generation whose document the render
+	// embedded in the configuration.
+	Generation int64
+
+	// UID identifies the object the document was read from; a
+	// different UID at bookkeeping time means the policy was replaced.
+	UID types.UID
 }
 
 func renderProxyConfig(ctx context.Context, reader client.Reader, spec *proxyv1alpha1.ProxySpec, namespace string, primary corev1.IPFamily) (*renderedConfig, error) {
 	cfg := nativeConfig{}
 	rendered := &renderedConfig{
-		PolicyDocuments:   map[string]string{},
-		PolicyGenerations: map[types.NamespacedName]int64{},
+		PolicyDocuments:  map[string]string{},
+		RenderedPolicies: map[types.NamespacedName]renderedPolicy{},
 	}
 
 	if spec.Admin != nil {
@@ -447,10 +461,10 @@ func renderFilterEntry(ctx context.Context, reader client.Reader, entry *proxyv1
 		filter["config_path"] = path
 		applyPolicyFilterConfig(filter, policy.Spec.Filter)
 		rendered.PolicyDocuments[path] = policy.Spec.Document
-		rendered.PolicyGenerations[types.NamespacedName{
+		rendered.RenderedPolicies[types.NamespacedName{
 			Namespace: refNamespace(entry.Ref, namespace),
 			Name:      entry.Ref.Name,
-		}] = policy.Generation
+		}] = renderedPolicy{Generation: policy.Generation, UID: policy.UID}
 	default:
 		return nil, fmt.Errorf("unsupported filter: neither inline nor policy reference")
 	}

@@ -26,6 +26,7 @@ func programmedByTestPolicy(namespace string, generation int64, programmedBy ...
 			Name:       "policy-a",
 			Namespace:  namespace,
 			Generation: generation,
+			UID:        "policy-a-uid",
 		},
 		Status: proxyv1alpha1.PraxisDefinitionStatus{
 			ProgrammedBy: programmedBy,
@@ -53,10 +54,17 @@ func programmedByTestProxy(policyNames ...string) *proxyv1alpha1.Proxy {
 	return proxy
 }
 
-// renderedGenerations builds the policy-generation map a render
-// produces for one referenced policy.
-func renderedGenerations(namespace, name string, generation int64) map[types.NamespacedName]int64 {
-	return map[types.NamespacedName]int64{{Namespace: namespace, Name: name}: generation}
+// renderedFor builds the render-state map for the policies a test's
+// render consumed, taking each policy's generation and UID.
+func renderedFor(policies ...*proxyv1alpha1.Policy) map[types.NamespacedName]renderedPolicy {
+	states := make(map[types.NamespacedName]renderedPolicy, len(policies))
+	for _, policy := range policies {
+		states[client.ObjectKeyFromObject(policy)] = renderedPolicy{
+			Generation: policy.Generation,
+			UID:        policy.UID,
+		}
+	}
+	return states
 }
 
 func programmedByTestReconciler(t *testing.T, objects ...client.Object) (*ProxyReconciler, client.Client) {
@@ -85,7 +93,7 @@ func TestReconcilePolicyProgrammedByAddsProxyToReferencedPolicy(t *testing.T) {
 	proxy := programmedByTestProxy("policy-a")
 	r, cl := programmedByTestReconciler(t, policy)
 
-	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedGenerations("default", "policy-a", 1)); err != nil {
+	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedFor(policy)); err != nil {
 		t.Fatalf("reconcile policy programmedBy: %v", err)
 	}
 
@@ -118,7 +126,7 @@ func TestReconcilePolicyProgrammedByIsIdempotentWhenAlreadyTracked(t *testing.T)
 
 	before := getProgrammedByTestPolicy(t, ctx, cl, types.NamespacedName{Namespace: "default", Name: "policy-a"})
 
-	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedGenerations("default", "policy-a", 3)); err != nil {
+	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedFor(policy)); err != nil {
 		t.Fatalf("reconcile policy programmedBy: %v", err)
 	}
 
@@ -148,7 +156,7 @@ func TestReconcilePolicyProgrammedByRefreshesConditionOnPolicyGenerationChange(t
 	proxy := programmedByTestProxy("policy-a")
 	r, cl := programmedByTestReconciler(t, policy)
 
-	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedGenerations("default", "policy-a", 2)); err != nil {
+	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedFor(policy)); err != nil {
 		t.Fatalf("reconcile policy programmedBy: %v", err)
 	}
 
@@ -220,7 +228,9 @@ func TestReconcilePolicyProgrammedByIgnoresMissingPolicy(t *testing.T) {
 	proxy := programmedByTestProxy("deleted-policy")
 	r, _ := programmedByTestReconciler(t)
 
-	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedGenerations("default", "deleted-policy", 1)); err != nil {
+	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, map[types.NamespacedName]renderedPolicy{
+		{Namespace: "default", Name: "deleted-policy"}: {Generation: 1, UID: "deleted-policy-uid"},
+	}); err != nil {
 		t.Fatalf("reconcile policy programmedBy: %v, want no error for missing policy", err)
 	}
 }
@@ -274,7 +284,7 @@ func TestReconcilePolicyProgrammedByIgnoresPolicyDeletedAfterGet(t *testing.T) {
 	r := policyDeletedMidReconcile(t, policy)
 
 	proxy := programmedByTestProxy("policy-a")
-	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedGenerations("default", "policy-a", 1)); err != nil {
+	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedFor(policy)); err != nil {
 		t.Fatalf("reconcile policy programmedBy: %v, want no error for a policy deleted after the get", err)
 	}
 }
@@ -296,7 +306,10 @@ func TestReconcilePolicyProgrammedByReportsTheRenderedGeneration(t *testing.T) {
 	proxy := programmedByTestProxy("policy-a")
 	r, cl := programmedByTestReconciler(t, policy)
 
-	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedGenerations("default", "policy-a", 1)); err != nil {
+	rendered := map[types.NamespacedName]renderedPolicy{
+		{Namespace: "default", Name: "policy-a"}: {Generation: 1, UID: policy.UID},
+	}
+	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, rendered); err != nil {
 		t.Fatalf("reconcile policy programmedBy: %v", err)
 	}
 
@@ -326,7 +339,36 @@ func TestReconcilePolicyProgrammedByRequeuesWhenPolicyWasReplaced(t *testing.T) 
 	proxy := programmedByTestProxy("policy-a")
 	r, cl := programmedByTestReconciler(t, policy)
 
-	err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedGenerations("default", "policy-a", 2))
+	err := r.reconcilePolicyProgrammedBy(ctx, proxy, map[types.NamespacedName]renderedPolicy{
+		{Namespace: "default", Name: "policy-a"}: {Generation: 2, UID: "previous-incarnation-uid"},
+	})
+	if err == nil {
+		t.Fatal("reconcile policy programmedBy = nil error, want an error requeueing the replaced policy")
+	}
+
+	got := getProgrammedByTestPolicy(t, ctx, cl, types.NamespacedName{Namespace: "default", Name: "policy-a"})
+	if len(got.Status.ProgrammedBy) != 0 {
+		t.Errorf("programmedBy = %v, want no entry recorded for a replaced policy", got.Status.ProgrammedBy)
+	}
+}
+
+// TestReconcilePolicyProgrammedByRequeuesWhenPolicyWasReplacedAtTheSameGeneration
+// covers the replacement a generation comparison cannot see: the
+// recreated policy restarts at the same generation number the render
+// consumed, so only the UID identifies the new object.
+func TestReconcilePolicyProgrammedByRequeuesWhenPolicyWasReplacedAtTheSameGeneration(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Both the rendered and the current policy are at generation 1;
+	// only the UID differs.
+	policy := programmedByTestPolicy("default", 1)
+	proxy := programmedByTestProxy("policy-a")
+	r, cl := programmedByTestReconciler(t, policy)
+
+	err := r.reconcilePolicyProgrammedBy(ctx, proxy, map[types.NamespacedName]renderedPolicy{
+		{Namespace: "default", Name: "policy-a"}: {Generation: 1, UID: "previous-incarnation-uid"},
+	})
 	if err == nil {
 		t.Fatal("reconcile policy programmedBy = nil error, want an error requeueing the replaced policy")
 	}
@@ -378,7 +420,7 @@ func TestPolicyStatusPatchConflictsWithConcurrentProgrammedWrite(t *testing.T) {
 					proxyReconciler := &ProxyReconciler{Client: c, Scheme: scheme}
 					if err := proxyReconciler.recordProxyOnPolicy(ctx,
 						types.NamespacedName{Namespace: "default", Name: policy.Name}, "default/gw",
-						policy.Generation); err != nil {
+						renderedPolicy{Generation: policy.Generation, UID: policy.UID}); err != nil {
 						return err
 					}
 				}
@@ -422,7 +464,7 @@ func TestReconcilePolicyProgrammedByTracksCrossNamespacePolicy(t *testing.T) {
 	}}
 	r, cl := programmedByTestReconciler(t, policy)
 
-	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedGenerations("other", "policy-a", 1)); err != nil {
+	if err := r.reconcilePolicyProgrammedBy(ctx, proxy, renderedFor(policy)); err != nil {
 		t.Fatalf("reconcile policy programmedBy: %v", err)
 	}
 
