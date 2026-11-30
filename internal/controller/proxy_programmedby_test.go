@@ -622,6 +622,22 @@ func TestMapPolicyUpdateToProxies(t *testing.T) {
 			},
 		},
 		{
+			// One informer update can carry a spec change and a
+			// delayed ProgrammedBy write at once: the proxy that
+			// dropped the reference must still be enqueued to clean
+			// up its stale entry.
+			name: "spec change and membership change are handled independently",
+			seed: []client.Object{
+				proxyReferencingTestPolicy("default", "gw"),
+			},
+			oldPolicy: programmedByTestPolicy("default", 1),
+			newPolicy: programmedByTestPolicy("default", 2, "default/gone"),
+			wantProxies: []types.NamespacedName{
+				{Namespace: "default", Name: "gone"},
+				{Namespace: "default", Name: "gw"},
+			},
+		},
+		{
 			name: "unrelated status change enqueues nothing",
 			oldPolicy: func() *proxyv1alpha1.Policy {
 				policy := programmedByTestPolicy("default", 1, "default/gw")

@@ -1004,31 +1004,40 @@ func (r *ProxyReconciler) enqueuePolicyUpdateProxies(ctx context.Context, e even
 //     reconciling proxy has already missed it; the delayed observation
 //     of that write re-enqueues the proxy to clean up after itself.
 //   - Unrelated status changes enqueue nothing.
+//
+// One informer update can combine a spec change with a membership
+// change, so the branches are evaluated independently. A proxy can
+// land in both sets; the workqueue deduplicates identical requests.
 func (r *ProxyReconciler) mapPolicyUpdateToProxies(ctx context.Context, oldPolicy, newPolicy *proxyv1alpha1.Policy) []reconcile.Request {
-	if newPolicy.Generation != oldPolicy.Generation {
-		policyKey := client.ObjectKeyFromObject(newPolicy).String()
-		var proxies proxyv1alpha1.ProxyList
-		if err := r.List(ctx, &proxies, client.MatchingFields{IndexPolicyRef: policyKey}); err != nil {
-			log.FromContext(ctx).Error(err, "list proxies referencing policy", "policy", policyKey)
-			return nil
-		}
-		requests := make([]reconcile.Request, 0, len(proxies.Items))
-		for i := range proxies.Items {
-			requests = append(requests, reconcile.Request{
-				NamespacedName: types.NamespacedName{
-					Namespace: proxies.Items[i].Namespace,
-					Name:      proxies.Items[i].Name,
-				},
-			})
-		}
-		return requests
-	}
-
 	var requests []reconcile.Request
+	if newPolicy.Generation != oldPolicy.Generation {
+		requests = append(requests, r.referencingProxies(ctx, newPolicy)...)
+	}
 	for _, key := range programmedByDifference(oldPolicy.Status.ProgrammedBy, newPolicy.Status.ProgrammedBy) {
 		if nn, ok := parseProxyKey(key); ok {
 			requests = append(requests, reconcile.Request{NamespacedName: nn})
 		}
+	}
+	return requests
+}
+
+// referencingProxies returns a request for every proxy whose filter
+// chains currently reference the policy.
+func (r *ProxyReconciler) referencingProxies(ctx context.Context, policy *proxyv1alpha1.Policy) []reconcile.Request {
+	policyKey := client.ObjectKeyFromObject(policy).String()
+	var proxies proxyv1alpha1.ProxyList
+	if err := r.List(ctx, &proxies, client.MatchingFields{IndexPolicyRef: policyKey}); err != nil {
+		log.FromContext(ctx).Error(err, "list proxies referencing policy", "policy", policyKey)
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(proxies.Items))
+	for i := range proxies.Items {
+		requests = append(requests, reconcile.Request{
+			NamespacedName: types.NamespacedName{
+				Namespace: proxies.Items[i].Namespace,
+				Name:      proxies.Items[i].Name,
+			},
+		})
 	}
 	return requests
 }
