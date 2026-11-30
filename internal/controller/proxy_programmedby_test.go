@@ -5,10 +5,13 @@ import (
 	"reflect"
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	proxyv1alpha1 "github.com/praxis-proxy/gateway-controller/api/proxy/v1alpha1"
 )
@@ -213,6 +216,61 @@ func TestReconcilePolicyProgrammedByIgnoresMissingPolicy(t *testing.T) {
 
 	if err := r.reconcilePolicyProgrammedBy(ctx, proxy); err != nil {
 		t.Fatalf("reconcile policy programmedBy: %v, want no error for missing policy", err)
+	}
+}
+
+// policyDeletedMidReconcile builds a reconciler whose status patches
+// fail as if the policy were deleted after the reconcile read it: the
+// tracked list and the render-resolved Get read the cache, while the
+// patch writes straight to the API server.
+func policyDeletedMidReconcile(t *testing.T, objects ...client.Object) *ProxyReconciler {
+	t.Helper()
+	scheme := proxyTestScheme(t)
+	cl := proxyTestClientBuilder(scheme).
+		WithStatusSubresource(&proxyv1alpha1.Policy{}).
+		WithObjects(objects...).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string,
+				obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption,
+			) error {
+				return apierrors.NewNotFound(
+					schema.GroupResource{Group: "praxis.io", Resource: "policies"}, obj.GetName())
+			},
+		}).
+		Build()
+	return &ProxyReconciler{Client: cl, Scheme: scheme}
+}
+
+func TestReconcilePolicyProgrammedByIgnoresPolicyDeletedAfterList(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// The index list finds the policy tracking the proxy, but it is
+	// deleted before the removal patch reaches the API server: a
+	// missing policy has nothing left to untrack, so the reconcile
+	// must not error the proxy into backoff retries.
+	policy := programmedByTestPolicy("default", 1, "default/gw")
+	r := policyDeletedMidReconcile(t, policy)
+
+	proxy := programmedByTestProxy()
+	if err := r.reconcilePolicyProgrammedBy(ctx, proxy); err != nil {
+		t.Fatalf("reconcile policy programmedBy: %v, want no error for a policy deleted after the list", err)
+	}
+}
+
+func TestReconcilePolicyProgrammedByIgnoresPolicyDeletedAfterGet(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// The render resolved the policy, but it is deleted before the
+	// tracking patch reaches the API server: there is nothing left to
+	// record on, so the reconcile must not error.
+	policy := programmedByTestPolicy("default", 1)
+	r := policyDeletedMidReconcile(t, policy)
+
+	proxy := programmedByTestProxy("policy-a")
+	if err := r.reconcilePolicyProgrammedBy(ctx, proxy); err != nil {
+		t.Fatalf("reconcile policy programmedBy: %v, want no error for a policy deleted after the get", err)
 	}
 }
 

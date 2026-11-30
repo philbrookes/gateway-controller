@@ -284,7 +284,9 @@ func (r *ProxyReconciler) recordProxyOnPolicy(ctx context.Context, nn types.Name
 		metav1.ConditionTrue, "Rendered",
 		"Policy is rendered into published proxy configurations", policy.Generation)
 	if err := r.Status().Patch(ctx, policy, patch); err != nil {
-		return fmt.Errorf("patch policy %s status: %w", nn, err)
+		// The Get read the cache, so the policy can be deleted before
+		// the patch lands; a missing policy has nothing to record on.
+		return client.IgnoreNotFound(fmt.Errorf("patch policy %s status: %w", nn, err))
 	}
 	return nil
 }
@@ -307,8 +309,12 @@ func (r *ProxyReconciler) removeProxyFromPolicy(ctx context.Context, policy *pro
 			"Policy is not rendered into any published proxy configuration", policy.Generation)
 	}
 	if err := r.Status().Patch(ctx, policy, patch); err != nil {
-		return fmt.Errorf("patch policy %s status: %w",
-			types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name}, err)
+		// The tracked list read the cache, so the policy can be gone
+		// by the time this patch lands; a missing policy has nothing
+		// left to untrack. Ignoring the NotFound avoids requeueing the
+		// proxy until the cache drops the deleted policy.
+		return client.IgnoreNotFound(fmt.Errorf("patch policy %s status: %w",
+			types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name}, err))
 	}
 	return nil
 }
