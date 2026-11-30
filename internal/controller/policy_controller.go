@@ -7,7 +7,6 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -18,6 +17,9 @@ import (
 	proxyv1alpha1 "github.com/praxis-proxy/gateway-controller/api/proxy/v1alpha1"
 )
 
+// IndexPolicyRef indexes Proxy objects by the "namespace/name" keys of
+// the policies their specs reference. The policy controller lists
+// against it to compute UsedBy.
 const IndexPolicyRef = ".spec.filterChains.policyRef"
 
 type PolicyReconciler struct {
@@ -97,17 +99,8 @@ func extractPolicyRefs(obj client.Object) []string {
 		return nil
 	}
 	var refs []string
-	seen := make(map[string]bool)
-	for _, chain := range proxy.Spec.FilterChains {
-		for _, entry := range chain.Filters {
-			if isPolicyRef(entry.Ref) {
-				key := refNamespace(entry.Ref, proxy.Namespace) + "/" + entry.Ref.Name
-				if !seen[key] {
-					seen[key] = true
-					refs = append(refs, key)
-				}
-			}
-		}
+	for _, nn := range referencedPolicyKeys(proxy) {
+		refs = append(refs, nn.String())
 	}
 	return refs
 }
@@ -117,21 +110,9 @@ func (r *PolicyReconciler) mapProxyToPolicies(ctx context.Context, obj client.Ob
 	if !ok {
 		return nil
 	}
-	seen := make(map[types.NamespacedName]bool)
 	var requests []reconcile.Request
-	for _, chain := range proxy.Spec.FilterChains {
-		for _, entry := range chain.Filters {
-			if isPolicyRef(entry.Ref) {
-				nn := types.NamespacedName{
-					Name:      entry.Ref.Name,
-					Namespace: refNamespace(entry.Ref, proxy.Namespace),
-				}
-				if !seen[nn] {
-					seen[nn] = true
-					requests = append(requests, reconcile.Request{NamespacedName: nn})
-				}
-			}
-		}
+	for _, nn := range referencedPolicyKeys(proxy) {
+		requests = append(requests, reconcile.Request{NamespacedName: nn})
 	}
 	return requests
 }
