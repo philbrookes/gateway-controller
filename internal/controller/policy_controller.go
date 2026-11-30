@@ -22,6 +22,12 @@ import (
 // against it to compute UsedBy.
 const IndexPolicyRef = ".spec.filterChains.policyRef"
 
+// IndexProgrammedBy indexes Policy objects by the "namespace/name"
+// keys of the proxies that have rendered them into published
+// configuration. The proxy controller lists against it to find
+// policies it must remove itself from when a reference is dropped.
+const IndexProgrammedBy = ".status.programmedBy"
+
 type PolicyReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
@@ -90,7 +96,13 @@ func (r *PolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 func SetupIndexes(ctx context.Context, indexer client.FieldIndexer) error {
-	return indexer.IndexField(ctx, &proxyv1alpha1.Proxy{}, IndexPolicyRef, extractPolicyRefs)
+	if err := indexer.IndexField(ctx, &proxyv1alpha1.Proxy{}, IndexPolicyRef, extractPolicyRefs); err != nil {
+		return fmt.Errorf("index proxy policy refs: %w", err)
+	}
+	if err := indexer.IndexField(ctx, &proxyv1alpha1.Policy{}, IndexProgrammedBy, extractProgrammedBy); err != nil {
+		return fmt.Errorf("index policy programmedBy: %w", err)
+	}
+	return nil
 }
 
 func extractPolicyRefs(obj client.Object) []string {
@@ -103,6 +115,14 @@ func extractPolicyRefs(obj client.Object) []string {
 		refs = append(refs, nn.String())
 	}
 	return refs
+}
+
+func extractProgrammedBy(obj client.Object) []string {
+	policy, ok := obj.(*proxyv1alpha1.Policy)
+	if !ok {
+		return nil
+	}
+	return policy.Status.ProgrammedBy
 }
 
 func (r *PolicyReconciler) mapProxyToPolicies(ctx context.Context, obj client.Object) []reconcile.Request {

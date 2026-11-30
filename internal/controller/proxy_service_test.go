@@ -17,7 +17,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	proxyv1alpha1 "github.com/praxis-proxy/gateway-controller/api/proxy/v1alpha1"
@@ -154,7 +153,7 @@ func TestReconcileService_IPFamilies(t *testing.T) {
 				Name: "http", Port: 8080, BindAddress: tt.bind, FilterChains: []string{"chain"},
 			}}
 			scheme := proxyTestScheme(t)
-			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(proxy).Build()
+			cl := proxyTestClientBuilder(scheme).WithObjects(proxy).Build()
 			r := &ProxyReconciler{Client: cl, Scheme: scheme}
 
 			if err := r.reconcileService(context.Background(), proxy); err != nil {
@@ -316,7 +315,7 @@ func TestReconcileProxy_ServiceFamilyConflict(t *testing.T) {
 		},
 		Spec: corev1.ServiceSpec{IPFamilies: []corev1.IPFamily{corev1.IPv6Protocol}},
 	}
-	cl := fake.NewClientBuilder().WithScheme(scheme).
+	cl := proxyTestClientBuilder(scheme).
 		WithStatusSubresource(&proxyv1alpha1.Proxy{}).
 		WithObjects(proxy, svc).Build()
 	r := &ProxyReconciler{Client: cl, Scheme: scheme}
@@ -402,7 +401,7 @@ func TestReconcileProxy_MixedBindsReconcileIdempotently(t *testing.T) {
 		{Name: "http", Port: 8080, BindAddress: &v4Bind, FilterChains: []string{"main"}},
 		{Name: "http6", Port: 8081, BindAddress: &v6Bind, FilterChains: []string{"main"}},
 	}
-	cl := fake.NewClientBuilder().WithScheme(scheme).
+	cl := proxyTestClientBuilder(scheme).
 		WithStatusSubresource(&proxyv1alpha1.Proxy{}).
 		WithObjects(proxy).Build()
 	r := &ProxyReconciler{Client: cl, Scheme: scheme}
@@ -453,7 +452,7 @@ func TestReconcileService_RetainsAllocatedNodePorts(t *testing.T) {
 	svc := nodePortServiceFor(proxy, 31234)
 
 	var serviceUpdates atomic.Int32
-	cl := fake.NewClientBuilder().WithScheme(scheme).
+	cl := proxyTestClientBuilder(scheme).
 		WithObjects(proxy, svc).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
@@ -498,7 +497,7 @@ func TestReconcileService_ClearsNodePortsWhenLeavingNodePortType(t *testing.T) {
 
 	proxy := guardTestProxy()
 	svc := nodePortServiceFor(proxy, 31234)
-	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(proxy, svc).Build()
+	cl := proxyTestClientBuilder(scheme).WithObjects(proxy, svc).Build()
 	r := &ProxyReconciler{Client: cl, Scheme: scheme}
 
 	if err := r.reconcileService(ctx, proxy); err != nil {

@@ -15,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -54,6 +55,7 @@ type ProxyReconciler struct {
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=praxis.io,resources=policies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=praxis.io,resources=policies/status,verbs=get;update;patch
 
 func (r *ProxyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
@@ -202,7 +204,113 @@ func (r *ProxyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		return ctrl.Result{}, err
 	}
 
+	// ProgrammedBy bookkeeping follows the proxy's own status: the
+	// publication it records is already persisted, so a failure here
+	// only delays the policy status update until the retry.
+	if err := r.reconcilePolicyProgrammedBy(ctx, &proxy); err != nil {
+		return ctrl.Result{}, fmt.Errorf("reconcile policy programmedBy: %w", err)
+	}
+
 	return ctrl.Result{}, nil
+}
+
+// reconcilePolicyProgrammedBy records this proxy on the status of the
+// policies its published configuration renders: each referenced policy
+// gains the "{namespace}/{name}" of the proxy in ProgrammedBy and a
+// Programmed=True condition. Policies that still list this proxy in
+// ProgrammedBy but are no longer referenced lose the entry, and a
+// policy whose ProgrammedBy becomes empty reports Programmed=False
+// with reason NotRendered.
+func (r *ProxyReconciler) reconcilePolicyProgrammedBy(ctx context.Context, proxy *proxyv1alpha1.Proxy) error {
+	proxyKey := proxy.Namespace + "/" + proxy.Name
+
+	referenced := referencedPolicyKeys(proxy)
+	referencedSet := make(map[types.NamespacedName]bool, len(referenced))
+	for _, nn := range referenced {
+		referencedSet[nn] = true
+	}
+
+	// The index finds every policy that still records this proxy,
+	// including ones in other namespaces the spec used to reference.
+	var tracked proxyv1alpha1.PolicyList
+	if err := r.List(ctx, &tracked, client.MatchingFields{IndexProgrammedBy: proxyKey}); err != nil {
+		return fmt.Errorf("list policies tracking proxy: %w", err)
+	}
+
+	for _, nn := range referenced {
+		if err := r.recordProxyOnPolicy(ctx, nn, proxyKey); err != nil {
+			return err
+		}
+	}
+	for i := range tracked.Items {
+		policy := &tracked.Items[i]
+		if referencedSet[types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name}] {
+			continue
+		}
+		if err := r.removeProxyFromPolicy(ctx, policy, proxyKey); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// recordProxyOnPolicy adds the proxy key to the policy's ProgrammedBy
+// and sets its Programmed condition, unless the status already
+// reflects this policy generation — the render that just ran resolved
+// the current spec. A policy missing from the cluster was deleted
+// after rendering resolved it, so there is nothing to record.
+func (r *ProxyReconciler) recordProxyOnPolicy(ctx context.Context, nn types.NamespacedName, proxyKey string) error {
+	policy := &proxyv1alpha1.Policy{}
+	if err := r.Get(ctx, nn, policy); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get policy %s: %w", nn, err)
+	}
+
+	tracked := slices.Contains(policy.Status.ProgrammedBy, proxyKey)
+	cond := apimeta.FindStatusCondition(policy.Status.Conditions, proxyv1alpha1.ConditionTypeProgrammed)
+	if tracked && cond != nil && cond.Status == metav1.ConditionTrue &&
+		cond.ObservedGeneration == policy.Generation {
+		return nil
+	}
+
+	patch := client.MergeFromWithOptions(policy.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	if !tracked {
+		policy.Status.ProgrammedBy = append(policy.Status.ProgrammedBy, proxyKey)
+		slices.Sort(policy.Status.ProgrammedBy)
+	}
+	setCondition(&policy.Status.Conditions, proxyv1alpha1.ConditionTypeProgrammed,
+		metav1.ConditionTrue, "Rendered",
+		"Policy is rendered into published proxy configurations", policy.Generation)
+	if err := r.Status().Patch(ctx, policy, patch); err != nil {
+		return fmt.Errorf("patch policy %s status: %w", nn, err)
+	}
+	return nil
+}
+
+// removeProxyFromPolicy drops the proxy key from the policy's
+// ProgrammedBy; a policy left with no proxies reports Programmed=False
+// with reason NotRendered.
+func (r *ProxyReconciler) removeProxyFromPolicy(ctx context.Context, policy *proxyv1alpha1.Policy, proxyKey string) error {
+	remaining := slices.DeleteFunc(slices.Clone(policy.Status.ProgrammedBy),
+		func(entry string) bool { return entry == proxyKey })
+	if len(remaining) == len(policy.Status.ProgrammedBy) {
+		return nil
+	}
+
+	patch := client.MergeFromWithOptions(policy.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	policy.Status.ProgrammedBy = remaining
+	if len(remaining) == 0 {
+		setCondition(&policy.Status.Conditions, proxyv1alpha1.ConditionTypeProgrammed,
+			metav1.ConditionFalse, "NotRendered",
+			"Policy is not rendered into any published proxy configuration", policy.Generation)
+	}
+	if err := r.Status().Patch(ctx, policy, patch); err != nil {
+		return fmt.Errorf("patch policy %s status: %w",
+			types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name}, err)
+	}
+	return nil
 }
 
 // resolveReferences reports the spec references that do not resolve

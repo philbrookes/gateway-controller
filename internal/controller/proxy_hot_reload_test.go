@@ -14,7 +14,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
@@ -77,7 +76,7 @@ func TestReconcileProxy_RolloutTriggers(t *testing.T) {
 			ctx := context.Background()
 			scheme := proxyTestScheme(t)
 			proxy := guardTestProxy()
-			cl := fake.NewClientBuilder().WithScheme(scheme).
+			cl := proxyTestClientBuilder(scheme).
 				WithStatusSubresource(&proxyv1alpha1.Proxy{}).
 				WithObjects(proxy).Build()
 			r := &ProxyReconciler{Client: cl, Scheme: scheme}
@@ -195,7 +194,7 @@ func TestReconcileProxy_UnchangedReconcileSkipsDeploymentUpdate(t *testing.T) {
 	})
 
 	var deploymentUpdates atomic.Int32
-	cl := fake.NewClientBuilder().WithScheme(scheme).
+	cl := proxyTestClientBuilder(scheme).
 		WithStatusSubresource(&proxyv1alpha1.Proxy{}).
 		WithObjects(proxy, &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: "gw-tls", Namespace: proxy.Namespace},

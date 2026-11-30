@@ -7,7 +7,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	proxyv1alpha1 "github.com/praxis-proxy/gateway-controller/api/proxy/v1alpha1"
 )
@@ -37,7 +36,7 @@ func TestUpdateReadyStatus_DesiredWorkload(t *testing.T) {
 				Status:     appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1},
 			}
 			scheme := proxyTestScheme(t)
-			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(deploy).Build()
+			cl := proxyTestClientBuilder(scheme).WithObjects(deploy).Build()
 			r := &ProxyReconciler{Client: cl, Scheme: scheme}
 			if err := r.updateReadyStatus(context.Background(), proxy); err != nil {
 				t.Fatal(err)
@@ -71,7 +70,7 @@ func TestUpdateReadyStatus_StaleScale(t *testing.T) {
 		Status:     appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1},
 	}
 	scheme := proxyTestScheme(t)
-	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(deploy).Build()
+	cl := proxyTestClientBuilder(scheme).WithObjects(deploy).Build()
 	r := &ProxyReconciler{Client: cl, Scheme: scheme}
 	if err := r.updateReadyStatus(context.Background(), proxy); err != nil {
 		t.Fatal(err)
