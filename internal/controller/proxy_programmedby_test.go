@@ -674,9 +674,17 @@ func TestMapPolicyUpdateToProxies(t *testing.T) {
 			t.Parallel()
 
 			scheme := proxyTestScheme(t)
+			// Building the fake client stamps a ResourceVersion on
+			// every seeded object, and parallel cases can share a
+			// fixture: seed copies so the writes stay off the
+			// shared ones.
+			seed := make([]client.Object, 0, len(test.seed))
+			for _, obj := range test.seed {
+				seed = append(seed, obj.DeepCopyObject().(client.Object))
+			}
 			cl := proxyTestClientBuilder(scheme).
 				WithIndex(&proxyv1alpha1.Proxy{}, IndexPolicyRef, extractPolicyRefs).
-				WithObjects(test.seed...).
+				WithObjects(seed...).
 				Build()
 			r := &ProxyReconciler{Client: cl, Scheme: scheme}
 
