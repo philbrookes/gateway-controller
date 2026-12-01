@@ -56,7 +56,7 @@ type ProxyReconciler struct {
 // +kubebuilder:rbac:groups=praxis.io,resources=proxies/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=praxis.io,resources=proxies/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=praxis.io,resources=policies,verbs=get;list;watch
@@ -481,6 +481,7 @@ func (r *ProxyReconciler) reconcileConfigMap(ctx context.Context, proxy *proxyv1
 		if err := controllerutil.SetControllerReference(proxy, desired, r.Scheme); err != nil {
 			return err
 		}
+		setManagedByLabel(desired)
 		desired.Data = map[string]string{configFileName: configData}
 		return nil
 	})
@@ -504,6 +505,7 @@ func (r *ProxyReconciler) reconcileDeployment(ctx context.Context, proxy *proxyv
 		if err := controllerutil.SetControllerReference(proxy, desired, r.Scheme); err != nil {
 			return err
 		}
+		setManagedByLabel(desired)
 		replicas := int32(1)
 		if proxy.Spec.Replicas != nil {
 			replicas = *proxy.Spec.Replicas
@@ -518,12 +520,33 @@ func (r *ProxyReconciler) reconcileDeployment(ctx context.Context, proxy *proxyv
 	return err
 }
 
+// managedByLabel and managedByValue select the objects this
+// controller owns; CacheOptions scopes the child informers on them.
+const (
+	managedByLabel = "app.kubernetes.io/managed-by"
+	managedByValue = "gateway-controller"
+)
+
 func proxyLabels(proxy *proxyv1alpha1.Proxy) map[string]string {
 	return map[string]string{
-		"app.kubernetes.io/name":       containerName,
-		"app.kubernetes.io/instance":   proxy.Name,
-		"app.kubernetes.io/managed-by": "gateway-controller",
+		"app.kubernetes.io/name":     containerName,
+		"app.kubernetes.io/instance": proxy.Name,
+		managedByLabel:               managedByValue,
 	}
+}
+
+// setManagedByLabel converges a child object onto the managed-by
+// label the scoped child caches select on. It merges rather than
+// replaces, so labels other actors placed on an owned child survive;
+// the label itself is asserted, because an owned child without it is
+// invisible to the child informers.
+func setManagedByLabel(obj metav1.Object) {
+	l := obj.GetLabels()
+	if l == nil {
+		l = map[string]string{}
+	}
+	l[managedByLabel] = managedByValue
+	obj.SetLabels(l)
 }
 
 // buildPodTemplate returns the pod template for the Praxis Deployment.
@@ -715,6 +738,7 @@ func (r *ProxyReconciler) reconcileService(ctx context.Context, proxy *proxyv1al
 		if err := controllerutil.SetControllerReference(proxy, desired, r.Scheme); err != nil {
 			return err
 		}
+		setManagedByLabel(desired)
 		desired.Spec.Selector = proxyLabels(proxy)
 		desired.Spec.Type = serviceType(proxy)
 		// On update, CreateOrUpdate has already fetched the stored

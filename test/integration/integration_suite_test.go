@@ -9,7 +9,6 @@ import (
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/praxis-proxy/gateway-controller/internal/controller"
 	"github.com/praxis-proxy/gateway-controller/test/utils"
@@ -26,10 +25,8 @@ func TestIntegration(t *testing.T) {
 	var cfg *rest.Config
 	k8sClient, cfg = utils.StartEnvtest(t)
 
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		Scheme:  utils.NewScheme(t),
-		Metrics: metricsserver.Options{BindAddress: "0"},
-	})
+	mgr, err := ctrl.NewManager(cfg, controller.ManagerOptions(
+		utils.NewScheme(t), "0", "", false))
 	if err != nil {
 		t.Fatalf("create manager: %v", err)
 	}
