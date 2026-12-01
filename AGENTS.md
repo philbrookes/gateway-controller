@@ -31,6 +31,23 @@ sibling of it. RBAC is generated per layer from recursive paths
 (`./pkg/controller/praxis/...`), so a `+kubebuilder:rbac` marker only
 reaches `config/rbac/role.yaml` if it lives inside the layer directory.
 
+## Repo Skill
+
+Any agent working in this repository — writing or changing code, reviewing a
+PR, creating or triaging issues, investigating behaviour, designing API
+changes — must load the `gateway-controller-craft` skill
+(`.agents/skills/gateway-controller-craft/SKILL.md`). It is the domain layer
+on top of the generic agent-skills and defines the eight correctness axes
+every change here is assessed against: cache footprint and resource access,
+reconciliation and convergence, watches and dependency changes, scale and
+resource size, status correctness, ownership and deletion, API and security
+boundaries, and verification suite selection.
+
+The skill is canonical in `.agents/skills/`. `.goose/skills/` and
+`.claude/skills/` hold relative symlinks to it so goose and Claude Code
+discover it natively — keep them symlinks, and edit the file under
+`.agents/`.
+
 ## Requirements
 
 - Go 1.20+
