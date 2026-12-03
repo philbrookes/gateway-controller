@@ -112,8 +112,8 @@ Programmed    True  ConfigPublished Configuration rendered to ConfigMap
 Ready         True  DeploymentReady 1/1 replicas ready
 ```
 
-`kubectl describe proxy demo` shows the same conditions with transition
-times, and the generated children:
+`kubectl -n praxis-demo describe proxy demo` shows the same conditions with
+transition times, and the generated children:
 
 ```console
 $ kubectl -n praxis-demo get deploy,svc,configmap
@@ -210,9 +210,10 @@ $ kubectl -n praxis-demo get proxy demo -o jsonpath='{.status.servingReplicas}{"
 
 ## 7. Break a reference: unresolved refs and the 30-second poll
 
-References the Proxy does not own cannot trigger a reconcile when they
-appear, so the controller polls. Create a Proxy whose `secretEnv` points at
-a Secret that does not exist yet:
+Referenced Secrets are not watched, so their (re)appearance cannot trigger
+a reconcile — the controller polls for them. (Policies are watched: a
+Policy's creation or edit enqueues the proxies referencing it.) Create a
+Proxy whose `secretEnv` points at a Secret that does not exist yet:
 
 ```console
 $ cat <<'EOF' | kubectl apply -f -
