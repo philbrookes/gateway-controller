@@ -68,11 +68,15 @@ The suite-selection rules live in `test/README.md`. This skill covers the
   or direct client, and why is that correct here?
 - The manager cache is label-scoped for the owned child types (ConfigMap,
   Deployment, Service — see `CacheOptions()`, which selects on the managed-by
-  label). A cached read of a scoped type reports unlabeled or foreign objects
-  as absent, so children are read through the `DirectClient`. A new child type
-  added to `Owns()` must be added to `CacheOptions()` scoping too, and its
-  objects must carry the label (`setManagedByLabel` converges pre-label
-  children onto it).
+  label). A scoped cache reports unlabeled or foreign objects as absent, so
+  reads of children and Secrets bypass it: `ClientOptions()` disables
+  cache-backed reads for those types, and the reconcilers use their ordinary
+  client. A new child type needs all three wirings — `Owns()` for events,
+  `CacheOptions()` scoping plus the managed-by label (`setManagedByLabel`
+  converges pre-label children onto it), and `ClientOptions()` `DisableFor`
+  for reads. Miss the last and an existing unlabeled child reads as absent:
+  reconciliation loops on a create that fails `AlreadyExists`. Test the miss:
+  a foreign object occupying the name, and a child missing the label.
 - Secrets are never cached: references resolve one `Get` at a time through the
   direct client, so no cluster-wide Secret informer — the classic controller
   memory hazard — ever starts. Referenced Secrets are not owned by the proxy,
@@ -206,10 +210,13 @@ The suite-selection rules live in `test/README.md`. This skill covers the
   condition reports the generation the *render consumed* — never the policy's
   current generation — because the render and the status write read the cache
   at different times, and status must not claim an unrendered generation.
-- Stale success: every path that patches status recomputes the conditions it
-  owns — including the validation-failure and render-error paths, which set
-  False conditions across all types. A success condition surviving a spec
-  change is a defect.
+- Stale success: a success condition surviving a spec change is a defect. The
+  invariant is that every path that patches status recomputes the conditions
+  it owns; current behaviour falls short of it in places — the
+  validation-failure path sets False across all four condition types, while
+  the render-error path sets only Accepted and ResolvedRefs, leaving
+  Programmed and Ready to survive until a later reconcile. Describe the
+  current behaviour, don't assume it; state the invariant separately.
 - Concurrent patches: merge patches replace the conditions array. Two writers
   on one object need optimistic lock plus retry, or strictly disjoint fields
   and a patch shape that cannot clobber — state which, and test it.
@@ -258,9 +265,12 @@ The suite-selection rules live in `test/README.md`. This skill covers the
   (`deprecation-and-migration`), not an edit.
 - Immutable fields: some are enforced at the API (the AI layer's `tenantRef`,
   `publishedName`); others are runtime facts the controller can only reject
-  in status — Service IP families are immutable in the apiserver, so
-  `retainedFamilyConflict` rejects a conflicting bind change *before*
-  publishing, with a message naming the way out.
+  in status. Kubernetes makes Service IP families conditionally mutable — a
+  secondary family can be added or removed, the primary cannot change — while
+  `retainedFamilyConflict` is stricter than the apiserver: it rejects any
+  change to the allocated family set *before* publishing, with a message
+  naming the way out. A controller restriction is not a Kubernetes
+  restriction; state which rule applies.
 - Least privilege: RBAC markers match actual access exactly; Secrets are
   get-only. The manager Deployment runs non-root, read-only root filesystem,
   all capabilities dropped (`config/manager/manager.yaml`) — changes must not
@@ -281,10 +291,12 @@ Suite selection per `test/README.md`:
   semantics, watch delivery, or garbage collection.
 - **Integration (envtest — real apiserver + etcd, no controllers):** schema
   and CEL validation, defaulting read-back, controller reconciliation logic,
-  all controllers together in one environment. Cannot prove garbage collection
-  (no kube-controller-manager), Deployment status progression (status must be
-  hand-set), RBAC enforcement (cluster-admin), Service IP allocation, kubelet
-  probes, or actual traffic.
+  all controllers together in one environment. Service ClusterIP and NodePort
+  allocation are provable here — both happen in the API server's service
+  storage, which envtest runs. Cannot prove garbage collection (no
+  kube-controller-manager), Deployment status progression (status must be
+  hand-set), RBAC enforcement (cluster-admin), kubelet probes, or actual
+  traffic delivery.
 - **E2E (kind, manager as it ships):** RBAC, cleanup and GC, finalizers, real
   rollouts, traffic actually served, config changes reaching the runtime (hot
   reload).
