@@ -48,8 +48,8 @@ Every reason the proxy controller writes, and what it claims:
 | `Accepted` | `False` | `ValidationError` | The spec failed controller-side validation. All four conditions are set `False` with this reason. |
 | `Accepted` | `False` | `ConfigRenderError` | Rendering the native configuration failed (for example: a referenced Policy does not exist, or an inline filter config sets a controller-reserved key). |
 | `ResolvedRefs` | `True` | `ResolvedRefs` | All references resolved: Policies during rendering, Secrets (TLS certificates, `secretEnv`) against the cluster. |
-| `ResolvedRefs` | `False` | `ConfigRenderError` | Reference resolution failed during rendering (missing Policy). |
-| `ResolvedRefs` | `False` | `UnresolvedRefs` | A referenced Secret is missing or lacks a required key. The controller requeues every 30 seconds to poll for it. |
+| `ResolvedRefs` | `False` | `ConfigRenderError` | Rendering failed — reported here even when every reference resolves (for example, an inline filter config setting a controller-reserved key). |
+| `ResolvedRefs` | `False` | `UnresolvedRefs` | A referenced Secret is missing, lacks a required key, or cannot be read (for example, `Forbidden`). The controller requeues every 30 seconds to poll for it. |
 | `ResolvedRefs` | `False` | `ValidationError` | The spec failed validation (set together with the other conditions). |
 | `Programmed` | `True` | `ConfigPublished` | The ConfigMap, Deployment, and Service writes all succeeded. `publishedRevision` was assigned. |
 | `Programmed` | `False` | `ServiceFamilyConflict` | A `bindAddress` change conflicts with the IP families the existing Service retains; the change is rejected before anything is published. |
@@ -77,15 +77,16 @@ own `observedGeneration` to see how current it is.
 |---|---|---|
 | Spec invalid (`ValidationError`) | All four set `False`; listener `Programmed` set `False` | — |
 | Render failed (`ConfigRenderError`) | `Accepted=False`, `ResolvedRefs=False` | `Programmed`, `Ready` retain previous values |
-| Unresolved Secret (`UnresolvedRefs`) | `ResolvedRefs=False` | `Accepted`, `Programmed`, `Ready` retain previous values |
+| Unresolved Secret (`UnresolvedRefs`) | `ResolvedRefs=False` | `Accepted=True` (set for this generation before the check); `Programmed`, `Ready` retain previous values |
 | Family conflict (`ServiceFamilyConflict`) | `Programmed=False` | `Accepted=True`, `ResolvedRefs=True` from this generation; `Ready` retains previous value |
 | Success | All four recomputed | — |
 
 On the validation, render, unresolved-reference, and family-conflict paths the
 reconcile does **not** requeue on error: the status is the report, and the next
-reconcile comes from the next spec change (or, for unresolved references, the
-30-second poll). Unexpected errors (API failures) are returned to the
-workqueue and retried with backoff.
+reconcile comes from the next spec change, the Policy event path (creating a
+missing Policy enqueues every referencing proxy), or, for unresolved
+references, the 30-second poll. Unexpected errors (API failures) are returned
+to the workqueue and retried with backoff.
 
 ### Status fields
 
@@ -132,12 +133,15 @@ A newly created Policy that no Proxy references has only an `Accepted`
 condition; `Programmed` appears once a proxy publishes a configuration that
 renders it.
 
-The `Programmed` condition's `observedGeneration` reports the policy
-generation **the render consumed** — never the policy's current generation.
-The render and the status write read the cluster at different times; if the
-policy is edited in between, the condition must not claim the newer, unrendered
-generation. `programmedBy` entries are `namespace/name` strings of the
-referencing proxies.
+For `Programmed=True` (`Rendered`), the condition's `observedGeneration`
+reports the policy generation **the render consumed** — never the policy's
+current generation. The render and the status write read the cluster at
+different times; if the policy is edited in between, the condition must not
+claim the newer, unrendered generation. For `Programmed=False`
+(`NotRendered`), no render is involved: the condition reports the policy's
+current generation at the time the last proxy dropped its reference.
+`programmedBy` entries are `namespace/name` strings of the referencing
+proxies.
 
 ### Status fields
 
@@ -146,7 +150,7 @@ referencing proxies.
 | `observedGeneration` | policy controller | The generation this policy reconcile inspected. |
 | `effectiveRevision` | policy controller | A 12-hex-character digest of the policy spec. |
 | `usedBy` | policy controller | `namespace/name` of every Proxy whose spec references this policy — computed from the specs, whether or not those proxies have published. Sorted. |
-| `programmedBy` | proxy controller | `namespace/name` of every Proxy whose **published** configuration renders this policy. Sorted. `usedBy` and `programmedBy` differ exactly by publication: a proxy that references but has not (yet) published appears in `usedBy` only. |
+| `programmedBy` | proxy controller | `namespace/name` of every Proxy whose **published** configuration renders this policy. Sorted. `usedBy` and `programmedBy` differ by publication: a proxy that references but has not (yet) published appears in `usedBy` only — except for stale `programmedBy` entries left by a deleted Proxy, which no reconcile removes (see [non-claims](#non-claims)). |
 
 ## Non-claims
 
@@ -178,10 +182,11 @@ reads them as stronger guarantees is wrong:
   [Operations](operations.md#known-limitations).
 - **Deleting a Proxy does not clean `programmedBy`** on the policies it
   referenced (tracked in
-  [#103](https://github.com/praxis-proxy/gateway-controller/issues/103)); the
-  entries persist until the Policy itself is deleted. Only `usedBy` converges
-  on proxy deletion — the policy controller recomputes it from live proxy
-  specs.
+  [#103](https://github.com/praxis-proxy/gateway-controller/issues/103));
+  proxy deletion itself removes nothing. The entries clear when the Policy is
+  deleted, or when a Proxy recreated under the same namespace/name reconciles
+  without the reference. Only `usedBy` converges on proxy deletion — the
+  policy controller recomputes it from live proxy specs.
 
 ## Observing status
 

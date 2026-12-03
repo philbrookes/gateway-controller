@@ -77,8 +77,10 @@ trailing, or consecutive hyphens.
 ### Filter chains and entries
 
 A filter chain is an ordered list of filter uses, referenced by name from
-listeners. A chain-level `conditions` list gates every filter in the chain;
-each entry's own `conditions` are appended to (AND-composed with) the chain's.
+listeners. A chain requires a non-empty `name` (unique within the proxy) and
+a non-empty `filters` list — admission rejects a chain that omits either. A
+chain-level `conditions` list gates every filter in the chain; each entry's
+own `conditions` are appended to (AND-composed with) the chain's.
 
 ```yaml
 filterChains:
@@ -252,8 +254,9 @@ condition says why it is not converging:
 - Whether an `inlineFilter.type` or rendered configuration is accepted by the
   Praxis build — the controller cannot know the runtime's registered filters
   (tracked in
-  [#83](https://github.com/praxis-proxy/gateway-controller/issues/83)). Bad
-  configuration is discovered by the pod failing to become ready.
+  [#83](https://github.com/praxis-proxy/gateway-controller/issues/83)). At
+  startup, bad configuration keeps the pod from becoming ready; a failed hot
+  reload leaves the previous configuration serving while the pod stays ready.
 - Policy document semantics — only YAML well-formedness is checked.
 - `filter.contextHeaders` keys and header prefixes — documented in the field
   description, but neither the schema nor the controller enforces them; the
@@ -298,5 +301,9 @@ with the Proxy.
 
 `v1alpha1` is the shipped version. New fields land as optional; anything
 removed or renamed is a migration, announced in advance. A field the schema
-does not describe is pruned silently on write — only a read-back proves a
-submitted field persists, which is what the integration suite asserts.
+does not describe is pruned silently on write — or rejected outright when
+the client requests strict field validation, kubectl's default — so only a
+read-back proves a submitted field persists, which is what the integration
+suite asserts. The exception is `inlineFilter.config`, which preserves
+unknown fields (`x-kubernetes-preserve-unknown-fields`): filter-specific
+keys persist there even though the schema does not name them.

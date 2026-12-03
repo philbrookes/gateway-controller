@@ -41,8 +41,11 @@ Notes:
 ## Rollback
 
 To roll back configuration, restore the Proxy spec (for example, re-apply the
-previous manifest). The controller converges back: filter-only changes hot
-reload back; restart-requiring changes roll out replacement pods.
+previous manifest) — and, if a referenced Policy's `spec.filter` was edited,
+restore that Policy too: rendering copies the policy's filter options into
+the proxy's ConfigMap, so restoring the Proxy alone does not revert them. The
+controller converges back: filter-only changes hot reload back;
+restart-requiring changes roll out replacement pods.
 
 A Deployment rollback (`kubectl rollout undo`) is **not** a configuration
 rollback: it only returns the pod template, while the live ConfigMap still
@@ -51,8 +54,10 @@ Deployment rollback load the *current* config. Restore the Proxy spec instead.
 
 ## Unresolved references
 
-References the Proxy does not own cannot trigger a reconcile when they
-appear. The behavior when one is missing:
+Referenced Secrets are not watched, so their (re)appearance cannot trigger
+a reconcile — the controller polls for them. Policies are watched: their
+create, edit, and recreation events enqueue the referencing proxies. The
+behavior when a reference is missing:
 
 - A referenced **Policy** missing at render time fails the render:
   `Accepted=False`, `ResolvedRefs=False` (reason `ConfigRenderError`), and the
@@ -62,9 +67,12 @@ appear. The behavior when one is missing:
 - A referenced **Secret** (TLS certificate or `secretEnv`) missing or lacking
   a key: `ResolvedRefs=False` (reason `UnresolvedRefs`), and the reconcile
   requeues every **30 seconds** (`unresolvedRefRequeueInterval`) to poll for
-  it. Nothing is published while a reference is unresolved — the controller
-  does not publish a pod that would block on a missing Secret volume or env
-  key. The last valid configuration stays published and running.
+  it. A Secret that cannot be read (for example, `Forbidden`) reports the
+  same way. Nothing is published while a reference is unresolved — the
+  controller does not publish a pod that would block on a missing Secret
+  volume or env key. The last valid configuration stays published; running
+  pods keep serving it, but a pod that needs replacing cannot start until
+  the reference resolves.
 - Editing a referenced Policy bumps its generation, which re-renders every
   referencing proxy; deleting and recreating a Policy is announced by the
   create event, which re-renders referencing proxies and re-records the new
@@ -164,10 +172,12 @@ Current behavior, tracked in issues — documented as-is, not promised:
 - **Deleting a Proxy leaves stale `programmedBy` entries** on the policies it
   referenced
   ([#103](https://github.com/praxis-proxy/gateway-controller/issues/103)).
-  The entries persist until the Policy itself is deleted: the only writer of
-  `programmedBy` is the referencing proxy's own reconcile, which no longer
-  runs after deletion. `usedBy` does converge — the policy controller
-  recomputes it from live proxy specs on every policy reconcile.
+  Proxy deletion itself removes nothing: the only writer of `programmedBy` is
+  the referencing proxy's own reconcile, which no longer runs. The entries
+  clear when the Policy is deleted, or when a Proxy recreated under the same
+  namespace/name reconciles without the reference. `usedBy` does converge —
+  the policy controller recomputes it from live proxy specs on every policy
+  reconcile.
 - **Status-only Proxy updates re-enqueue reconciles**
   ([#20](https://github.com/praxis-proxy/gateway-controller/issues/20)).
   Every proxy status write re-enqueues its own reconcile, and every proxy
@@ -191,8 +201,8 @@ Current behavior, tracked in issues — documented as-is, not promised:
 - N proxies referencing one popular policy each patch that policy's status;
   optimistic-lock conflicts convert to workqueue retries. A policy
   referenced by very many proxies serializes its status writes.
-- Every proxy with an unresolved reference polls every 30 seconds (see
-  [unresolved references](#unresolved-references)).
+- Every proxy with an unresolved Secret reference polls every 30 seconds
+  (see [unresolved references](#unresolved-references)).
 
 Measured limits: the e2e suite proves single-proxy convergence, hot reload,
 and listener rollout on kind, with a four-minute budget for ConfigMap
