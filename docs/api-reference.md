@@ -97,7 +97,7 @@ filterChains:
         ref:
           group: praxis.io
           kind: Policy
-          name: llm-guardrails
+          name: token-rate-limits
         conditions:
           - when: { pathPrefix: /v1/chat }
           - unless: { path: /v1/chat/healthz }
@@ -170,7 +170,7 @@ bind). Changes to any of these roll out new pods.
 apiVersion: praxis.io/v1alpha1
 kind: Policy
 metadata:
-  name: llm-guardrails
+  name: token-rate-limits
 spec:
   document: |
     version: "1"

@@ -164,7 +164,7 @@ demo-55ccc67cb4-b5t5j   0
 
 ConfigMap projection is asynchronous — the kubelet propagates the updated
 volume on its own schedule (the e2e suite budgets four minutes), so a hot
-reload is not immediate. This run took about fifty seconds.
+reload is not immediate.
 
 ## 6. Change the listener: rollout
 
