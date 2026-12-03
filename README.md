@@ -1,40 +1,22 @@
 # Control Plane for Praxis Gateways
 
-This controller will manage the Kubernetes based control plane API for Gateway implementations such as AI Gateway.
+This controller manages the Kubernetes control plane API for Gateway
+implementations such as AI Gateway: it translates `praxis.io/v1alpha1` Proxy
+and Policy resources into the ConfigMap, Deployment and Service the Praxis
+gateway runtime needs.
 
-## Proxy configuration updates
+## Documentation
 
-Filter-chain changes update the mounted ConfigMap for Praxis to reload without
-restarting pods. ConfigMap projection is asynchronous, so updates are not immediate.
-Listener, admin, and insecure-option changes trigger a rollout. Replica changes
-scale the Deployment without restarting existing pods. To roll back configuration,
-restore the Proxy spec; a Deployment rollback leaves the live ConfigMap unchanged.
-
-`Ready` and `servingReplicas` describe Deployment readiness. `publishedRevision`
-records completed configuration and workload writes; it does not confirm that each
-pod has reloaded the configuration. Bad configuration at startup prevents the
-pod becoming ready. A failed hot reload leaves Praxis serving its previous
-configuration.
-
-## Policy filter references
-
-Policy filter references render to the native policy filter: the controller
-resolves the referenced `Policy`, copies its filter options into the rendered
-entry, and points `config_path` at `/etc/praxis/policies/{namespace}/{name}.yaml`,
-collecting each referenced document under that path. Publishing the documents to
-the proxy and mounting them into the Praxis container are tracked separately, so
-until then a proxy with a policy reference renders and reports `Accepted=True`
-while its runtime has no policy document to load. A missing `Policy` fails
-rendering with `Accepted=False` and `ResolvedRefs=False` (`ConfigRenderError`),
-and the last valid configuration stays published.
-
-The controller watches `Policy` resources, so creating, editing or deleting a
-referenced `Policy` re-renders every proxy that references it. A deletion makes
-that re-render fail like any missing reference, but `Programmed` stays `True`:
-it reports that a configuration reached the `ConfigMap`, which the failed
-render left untouched.
-
-Proxy updates that change only `.status` do not trigger a reconcile.
+- [Getting started](docs/getting-started.md) — from install to serving traffic,
+  and the status progression a Proxy goes through as it converges.
+- [API reference](docs/api-reference.md) — Proxy and Policy fields, defaults,
+  constraints, and the validation split between admission and the controller.
+- [Status reference](docs/status-reference.md) — every condition type and
+  reason, and what status does and does not claim.
+- [Operations](docs/operations.md) — the reload/rollout/scale matrix, rollback,
+  unresolved-reference polling, RBAC and security posture, known limitations.
+- [Design docs](docs/design/) — the AI Gateway layer and forward-looking
+  proposals.
 
 ## Operator metrics
 
