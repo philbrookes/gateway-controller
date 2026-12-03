@@ -95,6 +95,57 @@ cluster, with the manager deployed as it ships.
 - **proxy_test.go**: a Proxy serves traffic, and configuration changes reach
   the runtime
 
+### Host requirements for the hot-reload scenario
+
+The hot-reload scenario proves the full reload chain: the controller renders
+the updated configuration into the ConfigMap, the kubelet projects it into
+the pod's mounted volume, and the running Praxis reloads without a pod
+restart. The spec waits on the two halves separately — a publication
+assertion that fails fast and names the controller, and a propagation wait
+whose timeout names kubelet projection or the runtime's config watcher — so
+a failure says which half blocked. The budgets live next to the scenario
+(`proxyPublishTimeout`, `proxyReloadTimeout` in `proxy_test.go`).
+
+The runtime half has a host requirement. Praxis watches its configuration
+with inotify, and inotify instances are a per-uid kernel budget
+(`fs.inotify.max_user_instances`, 128 by default). kind nodes run privileged
+in the host user namespace, so pod processes share that budget with
+everything else on the machine — IDEs, file indexers, desktop daemons. When
+the budget is exhausted the Praxis config watcher fails to start (in the
+pod's startup logs: `failed to start config file watcher ... No file
+descriptors available`) and hot reload never happens: the runtime keeps
+serving its startup configuration while the ConfigMap and the mounted file
+are already up to date. CI does not hit this because its runners start with
+an empty budget.
+
+If the scenario times out in its propagation phase:
+
+1. Read the failing assertion's message — it names the half that blocked.
+   Publication failures are controller-side; the propagation message means
+   the ConfigMap was published and the break is downstream.
+2. Read the diagnostics the spec prints on failure: Proxy status
+   (conditions, revisions), the published ConfigMap content, and the Praxis
+   startup logs — the watcher error above appears at startup, before
+   request logging floods the log tail.
+3. Check the host budget: `sysctl fs.inotify.max_user_instances`, and
+   per-uid instance counts (only your own processes are visible without
+   root): `find /proc/[0-9]*/fd -lname 'anon_inode:inotify' -printf '%u\n'
+   | sort | uniq -c`.
+
+Raise and persist the limit on the host running kind:
+
+```console
+echo fs.inotify.max_user_instances=1024 | sudo tee /etc/sysctl.d/99-inotify.conf
+sudo sysctl -w fs.inotify.max_user_instances=1024
+```
+
+Measured on the reference environment (single-node kind on podman): the
+controller publishes in ~2s, kubelet volume projection takes ~40s, and the
+scenario passes in ~80s — the four-minute reload budget is roughly 3x the
+healthy chain. A watcher that fails at startup never recovers until the pod
+restarts; a polling fallback for that failure belongs to the Praxis runtime,
+not this controller.
+
 ## Test Execution
 
 ```bash

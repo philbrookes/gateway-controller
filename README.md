@@ -69,6 +69,10 @@ For a local runtime build, load the image into the kind cluster and pass its ima
 reference as `PRAXIS_E2E_IMAGE` to Make. Direct Ginkgo or `go test` invocations must
 set that environment variable explicitly. The test allows up to four minutes for
 ConfigMap projection and reload, and fails if prerequisites are unavailable.
+The runtime's config watcher also needs headroom in the host's inotify instance
+budget; if the hot-reload spec times out in its propagation phase, see the
+[host requirements](test/README.md#host-requirements-for-the-hot-reload-scenario)
+in the test guide.
 
 Development follows the praxis-proxy [development conventions].
 
