@@ -2,9 +2,11 @@
 # filter references a Policy: the controller resolves it, renders the native
 # policy filter with config_path, and collects the document, but the
 # documents are not yet published to or mounted in the proxy's container
-# (tracked in separate issues). Applied as-is, the proxy reports Accepted
-# while its Praxis runtime cannot load the policy filter. Use inline
-# filters for a runnable proxy until policy publication lands.
+# (tracked in https://github.com/praxis-proxy/gateway-controller/issues/111).
+# Applied as-is, the proxy reports Accepted while its Praxis runtime cannot
+# load the policy filter. Use inline filters for a runnable proxy until
+# policy publication lands. See docs/getting-started.md for a runnable
+# example.
 apiVersion: praxis.io/v1alpha1
 kind: Proxy
 metadata:

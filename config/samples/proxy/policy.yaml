@@ -43,7 +43,7 @@ spec:
         - max_completion_tokens
         - temperature
         - top_p
-        - n
+        - "n"
       provider: openai
       requireModel: true
       requireRoute: true
