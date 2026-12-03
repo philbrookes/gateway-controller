@@ -47,6 +47,7 @@ The suite-selection rules live in `test/README.md`. This skill covers the
 | `debugging-and-error-recovery` | The trigger questions are the inventory for localising which layer failed |
 | `security-and-hardening` | Axis 7's Secret, RBAC, and status-trust specifics |
 | `performance-optimization` | Axis 4's controller-specific costs: cache, API volume, contention |
+| `observability-and-instrumentation` | Conditions are the user-facing signal; metrics are the operator's — the signal rule below demands both |
 
 ## Applying the axes by activity
 
@@ -312,5 +313,7 @@ Whatever the activity — review, issue, investigation, design note:
 2. **State the expected scale** explicitly, and label each limit as measured
    (with the evidence) or inferred.
 3. **Name the signal.** For every risk identified, name what would catch it at
-   runtime — a failing test, a condition with a reason, a log line. A risk
-   with no observable signal is a finding, not a footnote.
+   runtime — a failing test, a condition with a reason, a log line, a metric.
+   Conditions are the user-facing signal (resource state); metrics are the
+   operator's (reconcile error rate, workqueue depth, requeue volume). A
+   control-plane failure mode with neither is a finding, not a footnote.
