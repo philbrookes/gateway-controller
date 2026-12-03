@@ -126,8 +126,14 @@ var _ = Describe("Metrics endpoint", func() {
 
 		// The pending proxy is unresolved for the life of this spec —
 		// its condition was observed above and its secret is never
-		// created — so the gauge must count it.
-		Expect(gaugeValue(body, "gateway_controller_unresolved_reference_proxies")).
-			To(BeNumerically(">=", 1))
+		// created — so the gauge must count it. The condition wait
+		// proves the status patch landed, not that the recorder has
+		// run: it fires when the reconcile returns, and the outcome
+		// counter is incremented before the gauge is set, so the
+		// gauge read itself is what converges.
+		Eventually(func() float64 {
+			body = scrapeMetrics()
+			return gaugeValue(body, "gateway_controller_unresolved_reference_proxies")
+		}, proxyReconcileTimeout).Should(BeNumerically(">=", 1))
 	})
 })
