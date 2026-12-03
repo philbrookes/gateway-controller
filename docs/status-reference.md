@@ -179,7 +179,9 @@ reads them as stronger guarantees is wrong:
 - **Deleting a Proxy does not clean `programmedBy`** on the policies it
   referenced (tracked in
   [#103](https://github.com/praxis-proxy/gateway-controller/issues/103)); the
-  entries are dropped only when a later event reconciles the policy.
+  entries persist until the Policy itself is deleted. Only `usedBy` converges
+  on proxy deletion — the policy controller recomputes it from live proxy
+  specs.
 
 ## Observing status
 

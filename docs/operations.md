@@ -164,8 +164,10 @@ Current behavior, tracked in issues — documented as-is, not promised:
 - **Deleting a Proxy leaves stale `programmedBy` entries** on the policies it
   referenced
   ([#103](https://github.com/praxis-proxy/gateway-controller/issues/103)).
-  The entries are cleaned only when a later event reconciles the policy or
-  another proxy drops its reference.
+  The entries persist until the Policy itself is deleted: the only writer of
+  `programmedBy` is the referencing proxy's own reconcile, which no longer
+  runs after deletion. `usedBy` does converge — the policy controller
+  recomputes it from live proxy specs on every policy reconcile.
 - **Status-only Proxy updates re-enqueue reconciles**
   ([#20](https://github.com/praxis-proxy/gateway-controller/issues/20)).
   Every proxy status write re-enqueues its own reconcile, and every proxy
