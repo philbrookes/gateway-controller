@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"time"
@@ -460,15 +461,25 @@ func dumpProxyDiagnostics(ctx context.Context, namespace string) {
 		// config watcher that failed to start at boot is exactly the
 		// hot-reload failure mode (issues #115, #119), so capture the
 		// head of the log as well. LimitBytes truncates from the end,
-		// so fetch since the pod was created and truncate client-side.
+		// so stream since the pod was created and read only the first
+		// maxLogBytes — the discarded remainder is never transferred
+		// or buffered.
 		startup, err := coreClient.Pods(namespace).GetLogs(pod.Name, &corev1.PodLogOptions{
 			Container: "praxis", SinceTime: &pod.CreationTimestamp,
-		}).DoRaw(diagnosticCtx)
+		}).Stream(diagnosticCtx)
 		if err != nil {
-			GinkgoWriter.Printf("Pod %s: read Praxis startup logs: %v\n", pod.Name, err)
+			GinkgoWriter.Printf("Pod %s: stream Praxis startup logs: %v\n", pod.Name, err)
 		} else {
-			GinkgoWriter.Printf("Pod %s Praxis startup logs (first %d bytes since creation):\n%s\n",
-				pod.Name, maxLogBytes, startup[:min(len(startup), int(maxLogBytes))])
+			head, readErr := io.ReadAll(io.LimitReader(startup, maxLogBytes))
+			if closeErr := startup.Close(); closeErr != nil {
+				GinkgoWriter.Printf("Pod %s: close Praxis startup log stream: %v\n", pod.Name, closeErr)
+			}
+			if readErr != nil {
+				GinkgoWriter.Printf("Pod %s: read Praxis startup logs: %v\n", pod.Name, readErr)
+			} else {
+				GinkgoWriter.Printf("Pod %s Praxis startup logs (first %d bytes since creation):\n%s\n",
+					pod.Name, maxLogBytes, head)
+			}
 		}
 		logs, err := coreClient.Pods(namespace).GetLogs(pod.Name, &corev1.PodLogOptions{
 			Container: "praxis", TailLines: new(tailLines), LimitBytes: new(maxLogBytes),
