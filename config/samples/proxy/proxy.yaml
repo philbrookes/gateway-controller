@@ -2,6 +2,7 @@
 # filters before use. The controller publishes the Policy document to a
 # layout-keyed ConfigMap and whole-mounts it read-only at /etc/praxis/policies.
 # The native policy filter reads the document through its rendered config_path.
+# See docs/getting-started.md for a runnable example.
 apiVersion: praxis.io/v1alpha1
 kind: Proxy
 metadata:
