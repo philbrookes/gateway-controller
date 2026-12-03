@@ -17,6 +17,7 @@ mechanisms produce three change classes:
 | Spec change | Mechanism | Pod impact |
 |---|---|---|
 | Filter chain contents — filters, inline configs, conditions, chain-level conditions, policy filter options | ConfigMap update only | **Hot reload**: Praxis's config watcher reloads without restarting pods. |
+| `inlineFilter.files` declarations | None — not acted on | **No effect**: accepted by the schema but not resolved or mounted yet ([#93](https://github.com/praxis-proxy/gateway-controller/issues/93)). |
 | `listeners` (name, port, bind, TLS), `admin`, `insecureOptions`, `image`, `secretEnv` | Pod template change (startup revision) | **Rollout**: replacement pods start with the new settings; old pods drain. |
 | `replicas` | Deployment scale | **Scale**: no template change, no restart. |
 | `service.type` | Service update only | None — the Service type changes; pods are untouched. |
@@ -146,6 +147,10 @@ controller only publishes non-loopback admin binds when
 `insecureOptions.allowPublicAdmin` is set (see the
 [API reference](api-reference.md#admin-and-insecure-options)).
 
+The other `insecureOptions` — `allowPrivateEndpoints` and
+`allowPrivateUpstreams` — relax the runtime's private-address (SSRF)
+protections; see the [API reference](api-reference.md#admin-and-insecure-options).
+
 Condition messages that quote spec content (validation errors, render errors,
 unresolved references) are truncated to the API server's 32 KiB condition
 limit on a rune boundary.
@@ -173,6 +178,15 @@ Current behavior, tracked in issues — documented as-is, not promised:
   `programmedBy`), but the runtime has no document to load, so the pod never
   becomes ready. Until this lands, use inline filters for runnable proxies
   (`config/samples/proxy/proxy.yaml` documents the same caveat).
+- **Filter-entry `files` are accepted but not acted on**
+  ([#93](https://github.com/praxis-proxy/gateway-controller/issues/93)).
+  The schema validates `inlineFilter.files` references, but the controller
+  does not yet resolve `praxis://files/<name>` URIs, rewrite them in the
+  rendered configuration, or mount the backing Secrets/ConfigMaps — a
+  declared file changes nothing the proxy workload receives. Delivery is
+  phased; the schema and the path-resolution helpers have landed, and wiring
+  them into reconciliation is tracked in the
+  [plan](https://github.com/praxis-proxy/gateway-controller/blob/main/docs/planning/core-file-references-plan.md).
 - **Deleting a Proxy leaves stale `programmedBy` entries** on the policies it
   referenced
   ([#103](https://github.com/praxis-proxy/gateway-controller/issues/103)).
@@ -212,3 +226,12 @@ Measured limits: the e2e suite proves single-proxy convergence, hot reload,
 and listener rollout on kind, with a four-minute budget for ConfigMap
 projection plus reload. Multi-thousand-proxy behavior is inferred, not
 measured.
+
+## Operator metrics
+
+The manager serves Prometheus metrics on plain HTTP port 8080 (disabled by
+default; the shipped Deployment enables it): reconcile outcomes per
+controller, unresolved-reference polling load, failed child publications by
+stage, and policy status-write conflicts by writer. The
+[README](../README.md#operator-metrics) documents the full set, what each
+metric claims, and how to scrape it.
