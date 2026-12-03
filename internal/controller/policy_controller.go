@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -32,18 +33,44 @@ const IndexProgrammedBy = ".status.programmedBy"
 type PolicyReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+	// metrics records the operator-facing outcome of each reconcile.
+	// Nil means the process default, whose series are registered on
+	// controller-runtime's metrics Registry.
+	metrics *metricsRecorder
+}
+
+// recorder returns the reconciler's metrics, falling back to the
+// process default when none was injected.
+func (r *PolicyReconciler) recorder() *metricsRecorder {
+	if r.metrics != nil {
+		return r.metrics
+	}
+	return defaultMetrics
 }
 
 // +kubebuilder:rbac:groups=praxis.io,resources=policies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=praxis.io,resources=policies/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=praxis.io,resources=proxies,verbs=get;list;watch
 
+// Reconcile records the operator-facing outcome of the
+// reconciliation around the work itself, so every exit path is
+// classified exactly once.
 func (r *PolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	result, outcome, err := r.reconcile(ctx, req)
+	r.recorder().recordPolicyReconcile(outcome, err)
+	return result, err
+}
+
+//nolint:unparam // the policy controller never requeues today; the outcome-wrapping signature stays uniform with the proxy reconciler's
+func (r *PolicyReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, reconcileOutcome, error) {
 	log := logf.FromContext(ctx)
 
 	var policy proxyv1alpha1.Policy
 	if err := r.Get(ctx, req.NamespacedName, &policy); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, outcomeNotFound, nil
+		}
+		return ctrl.Result{}, "", err
 	}
 	// Policy status has two writers: this controller owns Accepted,
 	// EffectiveRevision and UsedBy, while the proxy controller writes
@@ -60,12 +87,14 @@ func (r *PolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 	revision, err := computeRevision(policy.Spec)
 	if err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, "", err
 	}
 	policy.Status.EffectiveRevision = revision
 
+	invalidDocument := false
 	var doc any
 	if err := yaml.Unmarshal([]byte(policy.Spec.Document), &doc); err != nil {
+		invalidDocument = true
 		apimeta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
 			Type:               proxyv1alpha1.ConditionTypeAccepted,
 			Status:             metav1.ConditionFalse,
@@ -86,7 +115,7 @@ func (r *PolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	policyKey := fmt.Sprintf("%s/%s", policy.Namespace, policy.Name)
 	var proxies proxyv1alpha1.ProxyList
 	if err := r.List(ctx, &proxies, client.MatchingFields{IndexPolicyRef: policyKey}); err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, "", err
 	}
 	var usedBy []string
 	for _, proxy := range proxies.Items {
@@ -96,10 +125,14 @@ func (r *PolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	policy.Status.UsedBy = usedBy
 
 	if err := r.Status().Patch(ctx, &policy, patch); err != nil {
-		return ctrl.Result{}, err
+		r.recorder().recordPolicyStatusConflict(writerPolicy, err)
+		return ctrl.Result{}, "", err
 	}
 
-	return ctrl.Result{}, nil
+	if invalidDocument {
+		return ctrl.Result{}, outcomeInvalidDocument, nil
+	}
+	return ctrl.Result{}, outcomeSucceeded, nil
 }
 
 func (r *PolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
