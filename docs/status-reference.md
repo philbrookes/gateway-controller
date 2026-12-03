@@ -69,9 +69,14 @@ Per-listener conditions (`status.listeners[].conditions`) currently carry only
 
 ### What each failure path writes
 
-Failure paths do not reset every condition. A condition whose stage did not run
-retains its value from the last successful reconcile — check each condition's
-own `observedGeneration` to see how current it is.
+Failure paths do not reset every condition. A condition whose stage did not
+run retains its value from the last successful reconcile. Each condition's
+`observedGeneration` shows which spec generation it was computed for — but
+generation alone does not flag staleness: without a spec change, a
+reconcile that sets `ResolvedRefs=False` can leave `Programmed=True`
+reporting the same generation, and a cluster change no event re-checks (a
+Secret deleted after the last successful reconcile) is invisible to status
+until the next reconcile. Read the conditions together.
 
 | Path | Conditions written | Other conditions |
 |---|---|---|
@@ -134,12 +139,13 @@ condition; `Programmed` appears once a proxy publishes a configuration that
 renders it.
 
 For `Programmed=True` (`Rendered`), the condition's `observedGeneration`
-reports the policy generation **the render consumed** — never the policy's
-current generation. The render and the status write read the cluster at
-different times; if the policy is edited in between, the condition must not
-claim the newer, unrendered generation. For `Programmed=False`
-(`NotRendered`), no render is involved: the condition reports the policy's
-current generation at the time the last proxy dropped its reference.
+reports the policy generation **the render consumed** — not necessarily the
+policy's current generation. The render and the status write read the
+cluster at different times; if the policy is edited in between, the
+condition still reports the consumed one rather than claiming the newer,
+unrendered generation. For `Programmed=False` (`NotRendered`), no render is
+involved: the condition reports the policy's current generation at the time
+the last proxy dropped its reference.
 `programmedBy` entries are `namespace/name` strings of the referencing
 proxies.
 

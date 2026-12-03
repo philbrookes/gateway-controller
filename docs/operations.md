@@ -54,10 +54,12 @@ Deployment rollback load the *current* config. Restore the Proxy spec instead.
 
 ## Unresolved references
 
-Referenced Secrets are not watched, so their (re)appearance cannot trigger
-a reconcile — the controller polls for them. Policies are watched: their
-create, edit, and recreation events enqueue the referencing proxies. The
-behavior when a reference is missing:
+Referenced Secrets are not watched. While a reference is unresolved, the
+reconcile polls for it every 30 seconds; after a successful reconcile no
+poll is scheduled, so a Secret deleted later is unnoticed until another
+event triggers a reconcile — `ResolvedRefs=True` goes stale in the
+meantime. Policies are watched: their create, edit, and recreation events
+enqueue the referencing proxies. The behavior when a reference is missing:
 
 - A referenced **Policy** missing at render time fails the render:
   `Accepted=False`, `ResolvedRefs=False` (reason `ConfigRenderError`), and the
@@ -70,9 +72,11 @@ behavior when a reference is missing:
   it. A Secret that cannot be read (for example, `Forbidden`) reports the
   same way. Nothing is published while a reference is unresolved — the
   controller does not publish a pod that would block on a missing Secret
-  volume or env key. The last valid configuration stays published; running
-  pods keep serving it, but a pod that needs replacing cannot start until
-  the reference resolves.
+  volume or env key. The last valid configuration stays published and its
+  pods keep serving it; a replacement pod depends on the Secrets the
+  retained Deployment references, so an unresolved reference in a spec
+  change that has not published does not block replacement — only a Secret
+  the published configuration itself needs, once missing, does.
 - Editing a referenced Policy bumps its generation, which re-renders every
   referencing proxy; deleting and recreating a Policy is announced by the
   create event, which re-renders referencing proxies and re-records the new
