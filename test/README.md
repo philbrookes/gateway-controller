@@ -128,13 +128,20 @@ If the scenario times out in its propagation phase:
    startup logs — the watcher error above appears at startup, before
    request logging floods the log tail.
 3. Check the host budget: `sysctl fs.inotify.max_user_instances`, and
-   per-uid instance counts (only your own processes are visible without
-   root): `find /proc/[0-9]*/fd -lname 'anon_inode:inotify' -printf '%u\n'
-   | sort | uniq -c`.
+   per-uid inotify file-descriptor counts (only your own processes are
+   visible without root): `find /proc/[0-9]*/fd -lname 'anon_inode:inotify'
+   -printf '%u\n' | sort | uniq -c`. Treat the count as an estimate: it
+   counts descriptors, and a duplicated descriptor overcounts a single
+   instance, so a count at or above the limit suggests exhaustion without
+   proving it.
 
-Raise and persist the limit on the host running kind:
+Raise and persist the limit on the host running kind — to at least 1024,
+and never below the current value: a host already configured above 1024
+should keep its higher limit, since lowering it can starve other watchers
+on the machine.
 
 ```console
+sysctl fs.inotify.max_user_instances
 echo fs.inotify.max_user_instances=1024 | sudo tee /etc/sysctl.d/99-inotify.conf
 sudo sysctl -w fs.inotify.max_user_instances=1024
 ```
