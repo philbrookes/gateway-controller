@@ -77,10 +77,11 @@ trailing, or consecutive hyphens.
 ### Filter chains and entries
 
 A filter chain is an ordered list of filter uses, referenced by name from
-listeners. A chain requires a non-empty `name` (unique within the proxy) and
-a non-empty `filters` list — admission rejects a chain that omits either. A
-chain-level `conditions` list gates every filter in the chain; each entry's
-own `conditions` are appended to (AND-composed with) the chain's.
+listeners. A chain requires a `name` — a DNS-1123 label of at most 63
+characters, pattern-enforced, unique within the proxy — and a non-empty
+`filters` list; admission rejects a chain that omits either. A chain-level
+`conditions` list gates every filter in the chain; each entry's own
+`conditions` are appended to (AND-composed with) the chain's.
 
 ```yaml
 filterChains:
@@ -113,6 +114,7 @@ filterChains:
 | `ref` | object | — | Exactly one of `ref` or `inlineFilter` (CEL). |
 | `inlineFilter.type` | string | — | **Required**, non-empty. A registered Praxis filter name. |
 | `inlineFilter.config` | object | — | Free-form filter configuration, flattened beside `filter:` in the native config. May not set the controller-reserved keys `name`, `filter`, `failure_mode`, `conditions`, `response_conditions`, `config_path` (controller validation at render time). |
+| `inlineFilter.files` | list | — | Named file dependencies, addressable in `config` as `praxis://files/<name>`: each entry has a DNS-1123 `name` (unique in the list) and exactly one of `secretRef`/`configMapRef` (CEL) — a same-namespace Secret or ConfigMap, with an optional `key` selecting one data entry. Schema-validated only; the controller does not yet resolve or mount them ([#93](https://github.com/praxis-proxy/gateway-controller/issues/93)). |
 | `ref.group` / `ref.kind` | string | — | **Required**, non-empty. Only `praxis.io` / `Policy` references are resolved today; anything else fails rendering. |
 | `ref.namespace` | string | Proxy's namespace | Cross-namespace policy references are allowed. |
 | `ref.version` | string | — | Optional; not used for resolution. |
@@ -160,9 +162,17 @@ validation). Loopback means `127.0.0.0/8`, `::1`, and IPv4-mapped loopback
 addresses — the same rule the runtime enforces.
 
 `insecureOptions` relaxes safety defaults in the Praxis runtime:
-`allowPrivateEndpoints` (route to RFC 1918 addresses), `allowUnboundedBody`
-(disable body size limits), `allowPublicAdmin` (permit non-loopback admin
-bind). Changes to any of these roll out new pods.
+`allowPrivateEndpoints` (route to RFC 1918 addresses), `allowPrivateUpstreams`
+(permit upstream hostnames and filter callouts that resolve to private,
+loopback, or other reserved addresses), `allowUnboundedBody` (disable body
+size limits), `allowPublicAdmin` (permit non-loopback admin bind). Changes to
+any of these roll out new pods.
+
+`allowPrivateUpstreams` is the only switch filter callouts such as MCP and
+Files servers honour; without it they cannot reach in-cluster servers. For
+upstream hostnames that resolve to a ClusterIP, prefer the narrower
+`trusted_private_endpoints` load-balancer cluster setting, set through
+inline filter `config`.
 
 ## Policy
 
@@ -218,11 +228,12 @@ contract; duplicating either side in the other is a defect.
 - Ranges: `replicas ≥ 1`, `port` 1–65535, `initTimeoutSeconds ≥ 1`,
   `maxBufferBytes ≥ 1`, response `status` codes 100–599.
 - Enums: `service.type`, `failureMode`, `bodyAccess`.
-- Patterns: Proxy name (DNS label, ≤63), listener name (IANA service name,
-  ≤15), `bindAddress` (IPv4/IPv6 literal).
-- Structural rules: unique list-map keys (chain names, listener names),
-  exactly one of `ref`/`inlineFilter`, exactly one of `when`/`unless` per
-  condition.
+- Patterns: Proxy name (DNS label, ≤63), chain name (DNS-1123 label, ≤63),
+  listener name (IANA service name, ≤15), `bindAddress` (IPv4/IPv6 literal).
+- Structural rules: unique list-map keys (chain names, listener names,
+  `files` entry names), exactly one of `ref`/`inlineFilter`, exactly one of
+  `secretRef`/`configMapRef` per `files` entry, exactly one of `when`/`unless`
+  per condition.
 
 These reject the object at `kubectl apply` — the Proxy or Policy never
 exists with a violating spec.

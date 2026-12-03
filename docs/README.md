@@ -22,5 +22,6 @@ Service the Praxis gateway runtime needs.
   prove, and where a new test belongs.
 - [CONTRIBUTING](../CONTRIBUTING.md) — pull request gates and conventions.
 
-The two-branch model: core API documentation lives on `main`; the AI Gateway
-layer's documentation lives on the `aigateway` branch.
+These documents cover the core `praxis.io/v1alpha1` API. The AI Gateway
+layer (`aigateway.praxis.io`: Tenant, AIGateway) is developed in the same
+repository; its design docs are in [design/](design/).
