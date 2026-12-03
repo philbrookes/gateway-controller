@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"net"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -17,6 +18,9 @@ import (
 var (
 	k8sClient client.Client
 	mgrClient client.Client
+	// metricsURL is the suite manager's metrics endpoint, scraped by
+	// the metrics spec.
+	metricsURL string
 )
 
 func TestIntegration(t *testing.T) {
@@ -25,8 +29,24 @@ func TestIntegration(t *testing.T) {
 	var cfg *rest.Config
 	k8sClient, cfg = utils.StartEnvtest(t)
 
+	// The suite's manager serves metrics on a real listener so the
+	// metrics spec can scrape the endpoint the way an operator's
+	// Prometheus would. The metricsserver API offers no way to
+	// discover the bound address after the fact, so the port is
+	// pre-allocated: listen on an ephemeral port, close it, and hand
+	// the address to the manager. The window between close and bind
+	// is a TOCTOU race, acceptable for a local test listener.
+	metricsLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("allocate metrics port: %v", err)
+	}
+	metricsURL = "http://" + metricsLn.Addr().String() + "/metrics"
+	if err := metricsLn.Close(); err != nil {
+		t.Fatalf("release metrics port: %v", err)
+	}
+
 	mgr, err := ctrl.NewManager(cfg, controller.ManagerOptions(
-		utils.NewScheme(t), "0", "", false))
+		utils.NewScheme(t), metricsLn.Addr().String(), "", false))
 	if err != nil {
 		t.Fatalf("create manager: %v", err)
 	}
