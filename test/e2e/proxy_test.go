@@ -23,7 +23,18 @@ import (
 
 const (
 	proxyStartupTimeout = 3 * time.Minute
-	proxyReloadTimeout  = 4 * time.Minute
+	// proxyReloadTimeout bounds the runtime half of the reload chain:
+	// kubelet ConfigMap volume projection plus the Praxis config
+	// watcher applying the new configuration. The measured worst case
+	// in isolation is ~80s (issue #115); 4 minutes is 3x that margin
+	// for full-suite load on a single-node kind cluster.
+	proxyReloadTimeout = 4 * time.Minute
+	// proxyPublishTimeout bounds the controller half: rendering the
+	// updated configuration into the ConfigMap. It stays well inside
+	// proxyReloadTimeout so an unpublished configuration fails fast at
+	// the publication assertion, attributed to the controller rather
+	// than to runtime propagation (issue #115).
+	proxyPublishTimeout = 1 * time.Minute
 	proxyRequestTimeout = 10 * time.Second
 	proxyPollInterval   = 2 * time.Second
 	proxyInitialPort    = int32(18080)
@@ -32,7 +43,11 @@ const (
 )
 
 var _ = Describe("Proxy runtime", func() {
-	It("hot reloads filters without restarting and rolls out listener changes", SpecTimeout(10*time.Minute),
+	// The spec timeout must exceed the sum of the per-phase budgets —
+	// 3m startup, 1m publication, 4m reload, 3m rollout, plus update
+	// round-trips — so an expired wait reports its own phase timeout
+	// and names the phase that blocked, not the spec timeout.
+	It("hot reloads filters without restarting and rolls out listener changes", SpecTimeout(12*time.Minute),
 		func(ctx context.Context) {
 			image := os.Getenv("PRAXIS_E2E_IMAGE")
 			Expect(image).NotTo(BeEmpty(), "set PRAXIS_E2E_IMAGE to a verified Praxis runtime image available to the cluster")
@@ -86,10 +101,32 @@ var _ = Describe("Proxy runtime", func() {
 				gom.Expect(body).To(Equal("v1"))
 			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
 
-			By("updating only the filter response and observing live traffic without a pod restart")
+			By("updating only the filter response")
 			updateProxy(ctx, key, func(spec *proxyv1alpha1.ProxySpec) {
 				spec.FilterChains[0].Filters[0].InlineFilter = staticResponse("v2")
 			})
+
+			// The reload chain has two halves with different owners: the
+			// controller renders the updated configuration into the
+			// ConfigMap, then kubelet volume projection and the Praxis
+			// config watcher propagate it into the running pod. Waiting
+			// on them separately makes a timeout name the half that
+			// blocked (issues #115, #119): a configuration that never
+			// reaches the ConfigMap fails fast at the publication
+			// assertion below, and only genuine propagation waits out
+			// the reload budget.
+			By("waiting for the controller to publish the updated filter configuration")
+			Eventually(func(gom Gomega, ctx context.Context) {
+				config := &corev1.ConfigMap{}
+				gom.Expect(k8sClient.Get(ctx, client.ObjectKey{
+					Namespace: key.Namespace, Name: key.Name + "-config",
+				}, config)).To(Succeed())
+				gom.Expect(config.Data["config.yaml"]).To(ContainSubstring("v2"),
+					"the controller did not publish the v2 filter configuration to the ConfigMap: "+
+						"a controller-side publication failure, not a runtime reload delay")
+			}).WithContext(ctx).WithTimeout(proxyPublishTimeout).WithPolling(proxyPollInterval).Should(Succeed())
+
+			By("observing the reloaded filter response on live traffic without a pod restart")
 			Eventually(func(gom Gomega, ctx context.Context) {
 				// Request the Service first: reading the Deployment
 				// template and pod state afterwards means an unwanted
@@ -99,7 +136,9 @@ var _ = Describe("Proxy runtime", func() {
 				// has not yet reflected.
 				body, err := proxyServiceBody(ctx, key, proxyInitialPort)
 				gom.Expect(err).NotTo(HaveOccurred())
-				gom.Expect(body).To(Equal("v2"))
+				gom.Expect(body).To(Equal("v2"),
+					"the ConfigMap holds the v2 configuration (publication confirmed above), "+
+						"kubelet volume projection or the Praxis config watcher did not propagate it to the running pod")
 				deployment := &appsv1.Deployment{}
 				gom.Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())
 				gom.Expect(deployment.Spec.Template).To(Equal(originalTemplate))
@@ -353,27 +392,83 @@ func proxyPodRestarts(ctx context.Context, namespace string) (map[types.UID]map[
 }
 
 // dumpProxyDiagnostics runs before namespace cleanup without adding assertions
-// that could replace the original test failure.
+// that could replace the original test failure. It captures the reload chain
+// in order — Proxy status, published ConfigMap, then pods — because the
+// namespace deletion in the same cleanup destroys the evidence: the Proxy
+// status records whether the controller published and at which generation,
+// and the ConfigMap content is the handoff the runtime chain consumes, so
+// together they separate a controller-side publication failure from a
+// kubelet-projection or config-watcher delay (issues #115, #119).
 func dumpProxyDiagnostics(ctx context.Context, namespace string) {
 	const (
-		maxPods        = 3
+		maxObjects     = 3
 		maxStatusBytes = 4096
+		maxConfigBytes = 16384
 		maxLogBytes    = int64(16384)
 		tailLines      = int64(50)
 	)
 	diagnosticCtx, cancel := context.WithTimeout(ctx, proxyRequestTimeout)
 	defer cancel()
+
+	proxies := &proxyv1alpha1.ProxyList{}
+	if err := k8sClient.List(diagnosticCtx, proxies, client.InNamespace(namespace)); err != nil {
+		GinkgoWriter.Printf("Proxy diagnostics: list proxies: %v\n", err)
+	} else {
+		for _, proxy := range proxies.Items[:min(len(proxies.Items), maxObjects)] {
+			status, err := json.Marshal(proxy.Status)
+			if err != nil {
+				GinkgoWriter.Printf("Proxy %s: encode status: %v\n", proxy.Name, err)
+				continue
+			}
+			GinkgoWriter.Printf("Proxy %s status: %s\n", proxy.Name, status[:min(len(status), maxStatusBytes)])
+		}
+	}
+
+	configs := &corev1.ConfigMapList{}
+	if err := k8sClient.List(diagnosticCtx, configs, client.InNamespace(namespace)); err != nil {
+		GinkgoWriter.Printf("Proxy diagnostics: list configmaps: %v\n", err)
+	} else {
+		for _, config := range configs.Items[:min(len(configs.Items), maxObjects)] {
+			// kube-root-ca.crt is injected into every namespace; it is
+			// not part of the reload chain.
+			if config.Name == "kube-root-ca.crt" {
+				continue
+			}
+			for name, data := range config.Data {
+				if len(data) > maxConfigBytes {
+					data = data[:maxConfigBytes] + "\n... truncated"
+				}
+				GinkgoWriter.Printf("ConfigMap %s key %s:\n%s\n", config.Name, name, data)
+			}
+		}
+	}
+
 	pods := &corev1.PodList{}
 	if err := k8sClient.List(diagnosticCtx, pods, client.InNamespace(namespace)); err != nil {
 		GinkgoWriter.Printf("Proxy diagnostics: list pods: %v\n", err)
 		return
 	}
-	for _, pod := range pods.Items[:min(len(pods.Items), maxPods)] {
+	for _, pod := range pods.Items[:min(len(pods.Items), maxObjects)] {
 		status, err := json.Marshal(pod.Status)
 		if err != nil {
 			GinkgoWriter.Printf("Pod %s: encode status: %v\n", pod.Name, err)
 		} else {
 			GinkgoWriter.Printf("Pod %s status: %s\n", pod.Name, status[:min(len(status), maxStatusBytes)])
+		}
+		// The startup lines carry watcher and configuration errors that
+		// ongoing request logging pushes out of the tail: a Praxis
+		// config watcher that failed to start at boot is exactly the
+		// hot-reload failure mode (issues #115, #119), so capture the
+		// head of the log as well. LimitBytes truncates from the end,
+		// so fetch since the pod was created and truncate client-side.
+		startup, err := coreClient.Pods(namespace).GetLogs(pod.Name, &corev1.PodLogOptions{
+			Container: "praxis", SinceTime: &pod.CreationTimestamp,
+		}).DoRaw(diagnosticCtx)
+		if err != nil {
+			GinkgoWriter.Printf("Pod %s: read Praxis startup logs: %v\n", pod.Name, err)
+		} else {
+			GinkgoWriter.Printf("Pod %s Praxis startup logs (first %d bytes since creation):\n%s\n",
+				pod.Name, maxLogBytes, startup[:min(len(startup), int(maxLogBytes))])
 		}
 		logs, err := coreClient.Pods(namespace).GetLogs(pod.Name, &corev1.PodLogOptions{
 			Container: "praxis", TailLines: new(tailLines), LimitBytes: new(maxLogBytes),
