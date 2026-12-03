@@ -1,0 +1,192 @@
+# Status Reference
+
+This reference documents the status the controllers write for `praxis.io/v1alpha1`
+Proxy and Policy resources: every condition type, every reason string the
+controllers emit, every status field, and — most importantly — what each claim
+does **not** mean. Status is the contract between the controller and whoever
+reads it; overstated status is a defect.
+
+The condition types are declared in
+[`api/proxy/v1alpha1/common_types.go`](../api/proxy/v1alpha1/common_types.go);
+the reasons are written by
+[`internal/controller/proxy_controller.go`](../internal/controller/proxy_controller.go)
+and
+[`internal/controller/policy_controller.go`](../internal/controller/policy_controller.go).
+
+Conditions follow the Kubernetes `metav1.Condition` shape (`type`, `status`,
+`reason`, `message`, `observedGeneration`, `lastTransitionTime`). Reason strings
+are stable identifiers: alert and tooling on the **reason**, not the message,
+which is human-oriented and may be truncated to the API server's 32 KiB
+condition limit (`truncateToRuneBoundary`, `maxConditionMessageLen`).
+
+## Proxy status
+
+A Proxy's status is written by exactly one controller (the proxy controller).
+All four condition types are set on it.
+
+### Condition types
+
+| Type | Meaning |
+|---|---|
+| `Accepted` | The spec is valid and the configuration rendered. |
+| `ResolvedRefs` | Every referenced object (Policy, Secret) was found with the required keys. |
+| `Programmed` | The rendered configuration and workload were written to the cluster. |
+| `Ready` | The Deployment finished rolling out the startup revision. |
+
+The intended steady state is `Accepted=True`, `ResolvedRefs=True`,
+`Programmed=True`, `Ready=True`, with `status.observedGeneration` equal to
+`metadata.generation`. A Proxy converges through these conditions in order:
+each stage's failure is reported before the next stage runs.
+
+### Reason vocabulary
+
+Every reason the proxy controller writes, and what it claims:
+
+| Condition | Status | Reason | Claims |
+|---|---|---|---|
+| `Accepted` | `True` | `Valid` | The spec passed controller validation and the native configuration rendered. |
+| `Accepted` | `False` | `ValidationError` | The spec failed controller-side validation. All four conditions are set `False` with this reason. |
+| `Accepted` | `False` | `ConfigRenderError` | Rendering the native configuration failed (for example: a referenced Policy does not exist, or an inline filter config sets a controller-reserved key). |
+| `ResolvedRefs` | `True` | `ResolvedRefs` | All references resolved: Policies during rendering, Secrets (TLS certificates, `secretEnv`) against the cluster. |
+| `ResolvedRefs` | `False` | `ConfigRenderError` | Reference resolution failed during rendering (missing Policy). |
+| `ResolvedRefs` | `False` | `UnresolvedRefs` | A referenced Secret is missing or lacks a required key. The controller requeues every 30 seconds to poll for it. |
+| `ResolvedRefs` | `False` | `ValidationError` | The spec failed validation (set together with the other conditions). |
+| `Programmed` | `True` | `ConfigPublished` | The ConfigMap, Deployment, and Service writes all succeeded. `publishedRevision` was assigned. |
+| `Programmed` | `False` | `ServiceFamilyConflict` | A `bindAddress` change conflicts with the IP families the existing Service retains; the change is rejected before anything is published. |
+| `Programmed` | `False` | `ValidationError` | The spec failed validation (set together with the other conditions). |
+| `Ready` | `True` | `DeploymentReady` | The Deployment rolled out the startup revision: replicas, updated replicas, and ready replicas all equal the desired count. |
+| `Ready` | `False` | `NoReadyReplicas` | The Deployment is missing, or zero of the desired replicas are ready. |
+| `Ready` | `False` | `RollingOut` | A rollout is in progress: some replicas are updated/ready but the rollout is not complete. |
+| `Ready` | `False` | `ValidationError` | The spec failed validation (set together with the other conditions). |
+
+Per-listener conditions (`status.listeners[].conditions`) currently carry only
+`Programmed`:
+
+| Condition | Status | Reason | Claims |
+|---|---|---|---|
+| `Programmed` | `True` | `Programmed` | This listener was rendered into the published configuration. |
+| `Programmed` | `False` | `ValidationError` | The spec failed validation; the message names the validation errors. |
+
+### What each failure path writes
+
+Failure paths do not reset every condition. A condition whose stage did not run
+retains its value from the last successful reconcile — check each condition's
+own `observedGeneration` to see how current it is.
+
+| Path | Conditions written | Other conditions |
+|---|---|---|
+| Spec invalid (`ValidationError`) | All four set `False`; listener `Programmed` set `False` | — |
+| Render failed (`ConfigRenderError`) | `Accepted=False`, `ResolvedRefs=False` | `Programmed`, `Ready` retain previous values |
+| Unresolved Secret (`UnresolvedRefs`) | `ResolvedRefs=False` | `Accepted`, `Programmed`, `Ready` retain previous values |
+| Family conflict (`ServiceFamilyConflict`) | `Programmed=False` | `Accepted=True`, `ResolvedRefs=True` from this generation; `Ready` retains previous value |
+| Success | All four recomputed | — |
+
+On the validation, render, unresolved-reference, and family-conflict paths the
+reconcile does **not** requeue on error: the status is the report, and the next
+reconcile comes from the next spec change (or, for unresolved references, the
+30-second poll). Unexpected errors (API failures) are returned to the
+workqueue and retried with backoff.
+
+### Status fields
+
+| Field | Writer | Meaning |
+|---|---|---|
+| `observedGeneration` | proxy controller | The generation this reconcile inspected. Set at the start of every reconcile, on every path. |
+| `desiredRevision` | proxy controller | A 12-hex-character digest of the rendered configuration, image, and `secretEnv` — the inputs the revision identifies. Set once rendering and reference resolution succeed, **before** children are written: it records intent. |
+| `publishedRevision` | proxy controller | The digest assigned only after the ConfigMap, Deployment, and Service writes all succeeded. Records completed publishes, never partial ones. |
+| `servingReplicas` | proxy controller | Ready replicas reported by the Deployment (`0` when the Deployment is missing). |
+| `listeners` | proxy controller | Per-listener status: `name`, `chainOrder` (the chain names this listener executes, in pipeline order), and conditions. Rebuilt on each successful reconcile. |
+| `availableFilters` | — | **Not populated in this version.** No controller writes it; treat it as reserved. |
+
+## Policy status
+
+Policy status has **two writers**, split by field:
+
+| Field / condition | Writer |
+|---|---|
+| `observedGeneration`, `effectiveRevision`, `usedBy`, `Accepted` | policy controller |
+| `programmedBy`, `Programmed` | proxy controller |
+
+Both patch with optimistic locking (`MergeFromWithOptimisticLock`): because a
+merge patch replaces the conditions list wholesale, a patch computed from a
+stale read conflicts instead of erasing the other writer's condition, and the
+workqueue retries from a fresh read.
+
+### Condition types
+
+| Type | Meaning |
+|---|---|
+| `Accepted` | The `spec.document` parses as YAML. |
+| `Programmed` | A published proxy configuration renders this policy. |
+
+### Reason vocabulary
+
+| Condition | Status | Reason | Claims |
+|---|---|---|---|
+| `Accepted` | `True` | `Valid` | The document parses as YAML. The controller does not validate policy document *semantics* — only the policy engine that loads the document can do that. |
+| `Accepted` | `False` | `InvalidDocument` | The document is not valid YAML; the message is the parse error. |
+| `Programmed` | `True` | `Rendered` | The policy's rendered filter entry — its `config_path` and typed filter options — is part of a proxy's **published** configuration. |
+| `Programmed` | `False` | `NotRendered` | No published proxy configuration renders this policy (set when the last referencing proxy dropped the reference). |
+
+A newly created Policy that no Proxy references has only an `Accepted`
+condition; `Programmed` appears once a proxy publishes a configuration that
+renders it.
+
+The `Programmed` condition's `observedGeneration` reports the policy
+generation **the render consumed** — never the policy's current generation.
+The render and the status write read the cluster at different times; if the
+policy is edited in between, the condition must not claim the newer, unrendered
+generation. `programmedBy` entries are `namespace/name` strings of the
+referencing proxies.
+
+### Status fields
+
+| Field | Writer | Meaning |
+|---|---|---|
+| `observedGeneration` | policy controller | The generation this policy reconcile inspected. |
+| `effectiveRevision` | policy controller | A 12-hex-character digest of the policy spec. |
+| `usedBy` | policy controller | `namespace/name` of every Proxy whose spec references this policy — computed from the specs, whether or not those proxies have published. Sorted. |
+| `programmedBy` | proxy controller | `namespace/name` of every Proxy whose **published** configuration renders this policy. Sorted. `usedBy` and `programmedBy` differ exactly by publication: a proxy that references but has not (yet) published appears in `usedBy` only. |
+
+## Non-claims
+
+These are the claims the status deliberately does **not** make. Tooling that
+reads them as stronger guarantees is wrong:
+
+- **`publishedRevision` is not runtime acknowledgement.** It records that the
+  configuration and workload were written. It does not confirm that any pod
+  has reloaded the configuration. There is no per-pod reload confirmation.
+- **`Ready` reports Deployment rollout, not config-reload acknowledgement.**
+  `DeploymentReady` means the rollout of the *startup revision* completed —
+  the revision recorded in the pod template annotation. A filter-chain change
+  that hot-reloads without a rollout does not flip `Ready` and is not
+  acknowledged by any condition.
+- **`servingReplicas` counts ready replicas** — replicas whose readiness probe
+  passed. It does not confirm those replicas loaded `desiredRevision`.
+- **`Accepted=True` does not mean the runtime can start.** Filter types are
+  not validated against the Praxis build's registered filters (tracked in
+  [#83](https://github.com/praxis-proxy/gateway-controller/issues/83)); a
+  configuration the runtime rejects at startup keeps `Programmed=True` while
+  the pod never becomes ready (`Ready=False`, `NoReadyReplicas`).
+- **Policy `Programmed=True` does not mean the runtime loaded the policy.**
+  The rendered filter entry points at
+  `/etc/praxis/policies/{namespace}/{name}.yaml`, but delivering the documents
+  into the proxy workload is not implemented yet (tracked in
+  [#111](https://github.com/praxis-proxy/gateway-controller/issues/111)); a
+  proxy with a policy reference publishes and reports `Accepted=True` while
+  its runtime has no document to load. See
+  [Operations](operations.md#known-limitations).
+- **Deleting a Proxy does not clean `programmedBy`** on the policies it
+  referenced (tracked in
+  [#103](https://github.com/praxis-proxy/gateway-controller/issues/103)); the
+  entries are dropped only when a later event reconciles the policy.
+
+## Observing status
+
+```console
+kubectl get proxy <name> -o jsonpath='{.status.conditions}' | jq
+kubectl get policy <name> -o jsonpath='{.status}' | jq
+kubectl describe proxy <name>      # conditions table
+kubectl get proxies -w             # print columns: Image, Replicas, Ready, Age
+kubectl get policies -w            # print columns: Accepted, Age
+```
