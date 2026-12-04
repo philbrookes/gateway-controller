@@ -59,14 +59,23 @@ Referenced Secrets are not watched. While a reference is unresolved, the
 reconcile polls for it every 30 seconds; after a successful reconcile no
 poll is scheduled, so a Secret deleted later is unnoticed until another
 event triggers a reconcile — `ResolvedRefs=True` goes stale in the
-meantime. Policies are watched: their create, edit, and recreation events
-enqueue the referencing proxies. The behavior when a reference is missing:
+meantime. Policies are watched: their create, edit, deletion, and
+recreation events enqueue the referencing proxies. Proxy updates that
+change only `.status` reconcile nothing: the proxy controller filters
+them out, and the policy controller's Proxy watch enqueues policies
+only on Proxy creation, deletion, and spec (generation) changes. The
+behavior when a reference is missing:
 
 - A referenced **Policy** missing at render time fails the render:
   `Accepted=False`, `ResolvedRefs=False` (reason `ConfigRenderError`), and the
   last valid configuration stays published — running pods keep serving it.
   When the Policy is created, its create event enqueues every referencing
-  proxy, which re-renders (`enqueuePolicyCreateProxies`).
+  proxy, which re-renders (`enqueuePolicyCreateProxies`); when it is deleted,
+  the delete event enqueues the same re-render — it finds the referencing
+  proxies through the Proxy-side reference index, which outlives the Policy —
+  and that re-render fails the same way while `Programmed` retains its value:
+  it reports that a configuration reached the ConfigMap, which the failed
+  render left untouched.
 - A referenced **Secret** (TLS certificate or `secretEnv`) missing or lacking
   a key: `ResolvedRefs=False` (reason `UnresolvedRefs`), and the reconcile
   requeues every **30 seconds** (`unresolvedRefRequeueInterval`) to poll for
@@ -79,9 +88,11 @@ enqueue the referencing proxies. The behavior when a reference is missing:
   change that has not published does not block replacement — only a Secret
   the published configuration itself needs, once missing, does.
 - Editing a referenced Policy bumps its generation, which re-renders every
-  referencing proxy; deleting and recreating a Policy is announced by the
-  create event, which re-renders referencing proxies and re-records the new
-  incarnation's UID.
+  referencing proxy. Deleting a referenced Policy enqueues them too (see
+  above); a delete and recreate close enough together can be collapsed by
+  the workqueue into a single reconcile that sees only the replacement.
+  Recreating a Policy is announced by the create event, which re-renders
+  referencing proxies and re-records the new incarnation's UID.
 
 Across many broken proxies, each polls every 30 seconds — real API server
 load to budget for.
@@ -196,12 +207,6 @@ Current behavior, tracked in issues — documented as-is, not promised:
   namespace/name reconciles without the reference. `usedBy` does converge —
   the policy controller recomputes it from live proxy specs on every policy
   reconcile.
-- **Status-only Proxy updates re-enqueue reconciles**
-  ([#20](https://github.com/praxis-proxy/gateway-controller/issues/20)).
-  Every proxy status write re-enqueues its own reconcile, and every proxy
-  event fans out to its referenced policies — extra work, not incorrect
-  behavior; the watch wiring itself (policy edits re-render referencing
-  proxies, policy recreation re-renders and re-records UIDs) is in place.
 - **Filter types are not validated against the Praxis build**
   ([#83](https://github.com/praxis-proxy/gateway-controller/issues/83)):
   an unknown filter type renders and publishes; the pod fails to start.
