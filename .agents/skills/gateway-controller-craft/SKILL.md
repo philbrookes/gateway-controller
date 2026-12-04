@@ -8,11 +8,12 @@ description: "The control-plane correctness discipline for this repository (prax
 ## Overview
 
 This repository is the control plane for the Praxis AI Gateway data plane:
-Kubernetes controllers that translate user-facing CRDs (`praxis.io` Proxy and
-Policy on `main`; the `aigateway.praxis.io` layer on its branch) into the
-ConfigMap, Deployment and Service the runtime needs. Two reconcilers share one
-manager: the proxy controller (renders config, publishes children, tracks
-policies) and the policy controller (validates documents, computes UsedBy).
+Kubernetes controllers that translate user-facing CRDs into the ConfigMap,
+Deployment and Service the runtime needs. Two API layers share one tree (see
+Layout in AGENTS.md): praxis (`praxis.io` Proxy and Policy — the proxy
+controller renders config, publishes children, tracks policies; the policy
+controller validates documents, computes UsedBy) and the aigateway facade
+(`aigateway.praxis.io` AIGateway and Tenant) that lowers to it.
 
 This skill is the **domain layer on top of the generic agent-skills**. The
 generic skills encode process (review before merge, tests as proof, spec before
@@ -69,19 +70,23 @@ The suite-selection rules live in `test/README.md`. This skill covers the
 - The manager cache is label-scoped for the owned child types (ConfigMap,
   Deployment, Service — see `CacheOptions()`, which selects on the managed-by
   label). A scoped cache reports unlabeled or foreign objects as absent, so
-  reads of children and Secrets bypass it: `ClientOptions()` disables
-  cache-backed reads for those types, and the reconcilers use their ordinary
-  client. A new child type needs all three wirings — `Owns()` for events,
-  `CacheOptions()` scoping plus the managed-by label (`setManagedByLabel`
-  converges pre-label children onto it), and `ClientOptions()` `DisableFor`
-  for reads. Miss the last and an existing unlabeled child reads as absent:
-  reconciliation loops on a create that fails `AlreadyExists`. Test the miss:
-  a foreign object occupying the name, and a child missing the label.
-- Secrets are never cached: references resolve one `Get` at a time through the
-  direct client, so no cluster-wide Secret informer — the classic controller
-  memory hazard — ever starts. Referenced Secrets are not owned by the proxy,
-  so nothing triggers a reconcile when one appears; the unresolved path
-  requeues to poll (`unresolvedRefRequeueInterval`, 30s).
+  reads of children bypass it: `ClientOptions()` disables cache-backed reads
+  for those types, and the reconcilers use their ordinary client. A new child
+  type needs all three wirings — `Owns()` for events, `CacheOptions()`
+  scoping plus the managed-by label (`setManagedByLabel` converges pre-label
+  children onto it), and `ClientOptions()` `DisableFor` for reads. Miss the
+  last and an existing unlabeled child reads as absent: reconciliation loops
+  on a create that fails `AlreadyExists`. Test the miss: a foreign object
+  occupying the name, and a child missing the label.
+- Secrets are never cached: the reconciler reads them through its `APIReader`
+  (wired from `mgr.GetAPIReader()` in `AddToManager`), one `Get` at a time.
+  The controller requests only `get` on Secrets, so a cache-backed read would
+  start an informer whose list/watch the RBAC denies; the dedicated reader
+  also keeps Secret reads correct inside a downstream manager this controller
+  does not configure, where `ClientOptions()` is not in force. Referenced
+  Secrets are not owned by the proxy, so nothing triggers a reconcile when
+  one appears; the unresolved path requeues to poll
+  (`unresolvedRefRequeueInterval`, 30s).
 - Any type touched through the cached client starts an informer for it —
   cluster-wide unless scoped. Say what each new cached type adds to memory and
   watch traffic.
