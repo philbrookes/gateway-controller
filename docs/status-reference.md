@@ -88,10 +88,10 @@ until the next reconcile. Read the conditions together.
 
 On the validation, render, unresolved-reference, and family-conflict paths the
 reconcile does **not** requeue on error: the status is the report, and the next
-reconcile comes from the next spec change, the Policy event path (creating a
-missing Policy enqueues every referencing proxy), or, for unresolved
-references, the 30-second poll. Unexpected errors (API failures) are returned
-to the workqueue and retried with backoff.
+reconcile comes from the next spec change, the Policy event path (creating,
+editing, or deleting a referenced Policy enqueues every referencing proxy),
+or, for unresolved references, the 30-second poll. Unexpected errors (API
+failures) are returned to the workqueue and retried with backoff.
 
 ### Status fields
 

@@ -212,8 +212,9 @@ $ kubectl -n praxis-demo get proxy demo -o jsonpath='{.status.servingReplicas}{"
 
 Referenced Secrets are not watched, so their (re)appearance cannot trigger
 a reconcile — the controller polls for them. (Policies are watched: a
-Policy's creation or edit enqueues the proxies referencing it.) Create a
-Proxy whose `secretEnv` points at a Secret that does not exist yet:
+Policy's creation, edit, or deletion enqueues the proxies referencing it.)
+Create a Proxy whose `secretEnv` points at a Secret that does not exist
+yet:
 
 ```console
 $ cat <<'EOF' | kubectl apply -f -
