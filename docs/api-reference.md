@@ -114,7 +114,7 @@ filterChains:
 | `ref` | object | — | Exactly one of `ref` or `inlineFilter` (CEL). |
 | `inlineFilter.type` | string | — | **Required**, non-empty. A registered Praxis filter name. |
 | `inlineFilter.config` | object | — | Free-form filter configuration, flattened beside `filter:` in the native config. May not set the controller-reserved keys `name`, `filter`, `failure_mode`, `conditions`, `response_conditions`, `config_path` (controller validation at render time). |
-| `inlineFilter.files` | list | — | Named file dependencies, addressable in `config` as `praxis://files/<name>`: each entry has a DNS-1123 `name` (unique in the list) and exactly one of `secretRef`/`configMapRef` (CEL) — a same-namespace Secret or ConfigMap, with an optional `key` selecting one data entry. Schema-validated only; the controller does not yet resolve or mount them ([#93](https://github.com/praxis-proxy/gateway-controller/issues/93)). |
+| `inlineFilter.files` | list | — | Named file dependencies, addressable in `config` as `praxis://files/<name>`: each entry has a DNS-1123 `name` (unique in the list) and exactly one of `secretRef`/`configMapRef` (CEL) — a same-namespace Secret or ConfigMap, with an optional `key` selecting one data entry. The controller rewrites matching URI values in the rendered config to paths under `/var/run/praxis/filter-chains/{chain}/files/` and mounts the sources read-only; a missing source or explicitly-requested key is reported as an unresolved reference. The bare `praxis://files` root resolves to the chain's files directory. |
 | `ref.group` / `ref.kind` | string | — | **Required**, non-empty. Only `praxis.io` / `Policy` references are resolved today; anything else fails rendering. |
 | `ref.namespace` | string | Proxy's namespace | Cross-namespace policy references are allowed. |
 | `ref.version` | string | — | Optional; not used for resolution. |
@@ -195,6 +195,7 @@ spec:
 | Field | Type | Default | Constraints |
 |---|---|---|---|
 | `document` | string | — | **Required**, non-empty. The Praxis Policy Engine document as a YAML string. The controller only checks that it parses as YAML (`Accepted`); semantics are validated by the policy engine at runtime. |
+| `files` | list | — | Named file dependencies, addressable in the document as `praxis://files/<name>` — same shape and validation as [`inlineFilter.files`](#filter-entry-fields). Schema-validated only: the controller does not resolve them while policy-document delivery is pending ([#111](https://github.com/praxis-proxy/gateway-controller/issues/111)). |
 | `filter.bodyAccess` | string | `"read_only"` | One of `read_only`, `read_write`. |
 | `filter.initTimeoutSeconds` | int32 | `30` | Minimum `1`. |
 | `filter.maxBufferBytes` | int64 | `10485760` | Minimum `1`. Request/response buffer ceiling in write mode. |
@@ -257,6 +258,11 @@ condition says why it is not converging:
   (`ConfigRenderError`).
 - A referenced Secret that is missing or lacks a key (`UnresolvedRefs`, with
   a 30-second retry poll).
+- A declared file source that is missing or lacks an explicitly-requested
+  key (`UnresolvedRefs`, with the 30-second retry poll).
+- A `praxis://files` URI that is malformed, names an undeclared file, or uses
+  the chain-root form in a chain that declares no files
+  (`ConfigRenderError`).
 - A `bindAddress` change that conflicts with the retained Service IP families
   (`ServiceFamilyConflict`).
 

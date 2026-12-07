@@ -11,13 +11,17 @@ The controller renders the Praxis configuration into the ConfigMap the pods
 mount, and the pod template carries a `praxis.io/startup-revision` annotation
 hashing the settings the runtime cannot reload
 (`computeStartupRevision` hashes `spec.listeners`, `spec.admin`,
-`spec.insecureOptions`, `spec.image`, and `spec.secretEnv`). The two
+`spec.insecureOptions`, `spec.image`, and `spec.secretEnv`). When a proxy
+declares `files` references, the ConfigMap name is additionally keyed on the
+file-mount layout: an edit that changes which files pods must mount
+publishes under a new ConfigMap name and rolls the Deployment, because a
+running pod cannot change its mounts. The two
 mechanisms produce three change classes:
 
 | Spec change | Mechanism | Pod impact |
 |---|---|---|
-| Filter chain contents — filters, inline configs, conditions, chain-level conditions, policy filter options | ConfigMap update only | **Hot reload**: Praxis's config watcher reloads without restarting pods. |
-| `inlineFilter.files` declarations | None — not acted on | **No effect**: accepted by the schema but not resolved or mounted yet ([#93](https://github.com/praxis-proxy/gateway-controller/issues/93)). |
+| Filter chain contents — filters, inline configs, conditions, chain-level conditions, policy filter options (with the set of mounted files unchanged) | ConfigMap update only | **Hot reload**: Praxis's config watcher reloads without restarting pods. |
+| `inlineFilter.files` — a change to the set of mounted files (adding, removing, or re-pointing a reference) | New layout-keyed ConfigMap and pod template | **Rollout**: pods mount files only at startup, so a mount-layout change publishes `<proxy>-config-<layout-key>` and rolls the Deployment; the previous layout's ConfigMap is pruned once the rollout completes. Reordering declarations alone is not a layout change — projection order is canonicalized. |
 | `listeners` (name, port, bind, TLS), `admin`, `insecureOptions`, `image`, `secretEnv` | Pod template change (startup revision) | **Rollout**: replacement pods start with the new settings; old pods drain. |
 | `replicas` | Deployment scale | **Scale**: no template change, no restart. |
 | `service.type` | Service update only | None — the Service type changes; pods are untouched. |
@@ -55,9 +59,10 @@ Deployment rollback load the *current* config. Restore the Proxy spec instead.
 
 ## Unresolved references
 
-Referenced Secrets are not watched. While a reference is unresolved, the
-reconcile polls for it every 30 seconds; after a successful reconcile no
-poll is scheduled, so a Secret deleted later is unnoticed until another
+Referenced Secrets and file sources are not watched. While a reference is
+unresolved, the reconcile polls for it every 30 seconds; after a successful
+reconcile no poll is scheduled, so a Secret or file source deleted later is
+unnoticed until another
 event triggers a reconcile — `ResolvedRefs=True` goes stale in the
 meantime. Policies are watched: their create, edit, deletion, and
 recreation events enqueue the referencing proxies. Proxy updates that
@@ -87,6 +92,13 @@ behavior when a reference is missing:
   retained Deployment references, so an unresolved reference in a spec
   change that has not published does not block replacement — only a Secret
   the published configuration itself needs, once missing, does.
+- A declared **file source** (an inline `files` Secret or ConfigMap) missing
+  or lacking an explicitly-requested key: the same `UnresolvedRefs` reporting
+  and 30-second poll. A reference that selects a single `key` requires it
+  even when a sibling reference mounts the whole source; a whole-source
+  projection tolerates any contents. Messages name the chain, kind, source,
+  and key — never values. A `praxis://files` URI that is malformed or names
+  an undeclared file fails rendering instead (`ConfigRenderError`).
 - Editing a referenced Policy bumps its generation, which re-renders every
   referencing proxy. Deleting a referenced Policy enqueues them too (see
   above); a delete and recreate close enough together can be collapsed by
@@ -118,8 +130,9 @@ The access posture behind those grants:
   list/watch loudly.
 - **Child caches are label-scoped** on `app.kubernetes.io/managed-by:
   gateway-controller`, bounding each informer to this controller's children
-  (three per Proxy). Owned children and Secrets are read through the direct
-  client because the scoped cache reports unlabeled or foreign objects as
+  (three per Proxy). Owned children, Secrets, and file-source ConfigMaps
+  are read through the direct client because the scoped cache reports
+  unlabeled or foreign objects as
   absent — which also keeps the adoption guard and the
   `default/kubernetes` Service family read working.
 - **Proxy and Policy informers stay unscoped** — their count is the
@@ -177,6 +190,11 @@ limit on a rune boundary.
   the proxy from the policy's `programmedBy` — including references from
   other namespaces, found through the `programmedBy` field index — and a
   policy left with no proxies reports `Programmed=False` (`NotRendered`).
+  Deleting a Proxy converges the same way: the policy controller prunes
+  `programmedBy` entries whose proxy no longer references the policy, and a
+  delete the controller never observes heals at the informer resync (ten
+  hours by default) or the next event touching the policy — the same
+  backstop `usedBy` relies on.
 
 ## Known limitations
 
@@ -189,24 +207,14 @@ Current behavior, tracked in issues — documented as-is, not promised:
   `programmedBy`), but the runtime has no document to load, so the pod never
   becomes ready. Until this lands, use inline filters for runnable proxies
   (`config/samples/proxy/proxy.yaml` documents the same caveat).
-- **Filter-entry `files` are accepted but not acted on**
+- **`Policy.spec.files` are accepted but not acted on**
   ([#93](https://github.com/praxis-proxy/gateway-controller/issues/93)).
-  The schema validates `inlineFilter.files` references, but the controller
-  does not yet resolve `praxis://files/<name>` URIs, rewrite them in the
-  rendered configuration, or mount the backing Secrets/ConfigMaps — a
-  declared file changes nothing the proxy workload receives. Delivery is
-  phased; the schema and the path-resolution helpers have landed, and wiring
-  them into reconciliation is tracked in the
-  [plan](https://github.com/praxis-proxy/gateway-controller/blob/main/docs/planning/core-file-references-plan.md).
-- **Deleting a Proxy leaves stale `programmedBy` entries** on the policies it
-  referenced
-  ([#103](https://github.com/praxis-proxy/gateway-controller/issues/103)).
-  Proxy deletion itself removes nothing: the only writer of `programmedBy` is
-  the referencing proxy's own reconcile, which no longer runs. The entries
-  clear when the Policy is deleted, or when a Proxy recreated under the same
-  namespace/name reconciles without the reference. `usedBy` does converge —
-  the policy controller recomputes it from live proxy specs on every policy
-  reconcile.
+  Inline-filter `files` are fully wired — resolved, mounted, and rewritten
+  (see the [reload matrix](#configuration-changes-the-reload-matrix)) — but
+  policy documents are not delivered to the proxy workload yet, so file
+  references declared on a Policy are not resolved. Later phases of the
+  [plan](https://github.com/praxis-proxy/gateway-controller/blob/main/docs/planning/core-file-references-plan.md)
+  add cross-namespace sources and revision reuse.
 - **Filter types are not validated against the Praxis build**
   ([#83](https://github.com/praxis-proxy/gateway-controller/issues/83)):
   an unknown filter type renders and publishes; the pod fails to start.

@@ -111,7 +111,7 @@ Policy status has **two writers**, split by field:
 | Field / condition | Writer |
 |---|---|
 | `observedGeneration`, `effectiveRevision`, `usedBy`, `Accepted` | policy controller |
-| `programmedBy`, `Programmed` | proxy controller |
+| `programmedBy`, `Programmed` | proxy controller (claims a render) and policy controller (prunes entries whose proxy no longer references the policy, including on Proxy deletion) |
 
 Both patch with optimistic locking (`MergeFromWithOptimisticLock`): because a
 merge patch replaces the conditions list wholesale, a patch computed from a
@@ -132,7 +132,7 @@ workqueue retries from a fresh read.
 | `Accepted` | `True` | `Valid` | The document parses as YAML. The controller does not validate policy document *semantics* — only the policy engine that loads the document can do that. |
 | `Accepted` | `False` | `InvalidDocument` | The document is not valid YAML; the message is the parse error. |
 | `Programmed` | `True` | `Rendered` | The policy's rendered filter entry — its `config_path` and typed filter options — is part of a proxy's **published** configuration. |
-| `Programmed` | `False` | `NotRendered` | No published proxy configuration renders this policy (set when the last referencing proxy dropped the reference). |
+| `Programmed` | `False` | `NotRendered` | No published proxy configuration renders this policy — set when the last referencing proxy dropped the reference or was deleted; either writer uses this reason, so the condition stays coherent. |
 
 A newly created Policy that no Proxy references has only an `Accepted`
 condition; `Programmed` appears once a proxy publishes a configuration that
@@ -145,7 +145,7 @@ cluster at different times; if the policy is edited in between, the
 condition still reports the consumed one rather than claiming the newer,
 unrendered generation. For `Programmed=False` (`NotRendered`), no render is
 involved: the condition reports the policy's current generation at the time
-the last proxy dropped its reference.
+of the last removal — a dropped reference or a pruned entry.
 `programmedBy` entries are `namespace/name` strings of the referencing
 proxies.
 
@@ -156,7 +156,7 @@ proxies.
 | `observedGeneration` | policy controller | The generation this policy reconcile inspected. |
 | `effectiveRevision` | policy controller | A 12-hex-character digest of the policy spec. |
 | `usedBy` | policy controller | `namespace/name` of every Proxy whose spec references this policy — computed from the specs, whether or not those proxies have published. Sorted. |
-| `programmedBy` | proxy controller | `namespace/name` of every Proxy whose **published** configuration renders this policy. Sorted. `usedBy` and `programmedBy` differ by publication: a proxy that references but has not (yet) published appears in `usedBy` only — except for stale `programmedBy` entries left by a deleted Proxy, which no reconcile removes (see [non-claims](#non-claims)). |
+| `programmedBy` | proxy controller (claims), policy controller (prunes) | `namespace/name` of every Proxy whose **published** configuration renders this policy. Sorted. `usedBy` and `programmedBy` differ by publication: a proxy that references but has not (yet) published appears in `usedBy` only. Entries whose proxy no longer references the policy are pruned by the policy controller, so the two fields cannot disagree about who references the policy. |
 
 ## Non-claims
 
@@ -186,13 +186,12 @@ reads them as stronger guarantees is wrong:
   proxy with a policy reference publishes and reports `Accepted=True` while
   its runtime has no document to load. See
   [Operations](operations.md#known-limitations).
-- **Deleting a Proxy does not clean `programmedBy`** on the policies it
-  referenced (tracked in
-  [#103](https://github.com/praxis-proxy/gateway-controller/issues/103));
-  proxy deletion itself removes nothing. The entries clear when the Policy is
-  deleted, or when a Proxy recreated under the same namespace/name reconciles
-  without the reference. Only `usedBy` converges on proxy deletion — the
-  policy controller recomputes it from live proxy specs.
+- **`programmedBy` can lag a Proxy deletion the controller never observed** —
+  the manager was down when it happened, or the enqueue was lost with it. The
+  delete event itself prunes the entry on the reconcile it enqueues; a missed
+  one heals only at the informer resync (controller-runtime defaults to ten
+  hours) or the next event touching the policy — the same backstop `usedBy`
+  relies on.
 
 ## Observing status
 
