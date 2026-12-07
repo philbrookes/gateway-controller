@@ -8,7 +8,7 @@ status subresource:
 | `proxies.praxis.io` | `Proxy` | Runs and configures a Praxis gateway: image, replicas, listeners, filter chains, Service. |
 | `policies.praxis.io` | `Policy` | A reusable Praxis Policy Engine document referenced from a Proxy's filter chains. |
 
-Types are declared in [`api/proxy/v1alpha1/`](../api/proxy/v1alpha1/). The
+Types are declared in [`api/praxis/v1alpha1/`](../api/praxis/v1alpha1/). The
 `kubectl explain` text is generated from the same field comments this
 reference paraphrases; where they disagree, file an issue — the code and
 `kubectl explain` are authoritative.
@@ -47,7 +47,7 @@ spec:
 | `filterChains` | list | — | Map keyed by unique `name`. |
 | `listeners` | list | — | **Required**, at least one item. Map keyed by unique `name`. |
 | `admin` | object | — | Admin interface; `address` is **required** when `admin` is set (e.g. `"127.0.0.1:19901"`). |
-| `insecureOptions` | object | — | See [Insecure options](#insecure-options). |
+| `insecureOptions` | object | — | See [Admin and insecure options](#admin-and-insecure-options). |
 
 #### Proxy `metadata.name`
 

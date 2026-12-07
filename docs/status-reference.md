@@ -7,11 +7,11 @@ does **not** mean. Status is the contract between the controller and whoever
 reads it; overstated status is a defect.
 
 The condition types are declared in
-[`api/proxy/v1alpha1/common_types.go`](../api/proxy/v1alpha1/common_types.go);
+[`api/praxis/v1alpha1/common_types.go`](../api/praxis/v1alpha1/common_types.go);
 the reasons are written by
-[`internal/controller/proxy_controller.go`](../internal/controller/proxy_controller.go)
+[`pkg/controller/praxis/proxy_controller.go`](../pkg/controller/praxis/proxy_controller.go)
 and
-[`internal/controller/policy_controller.go`](../internal/controller/policy_controller.go).
+[`pkg/controller/praxis/policy_controller.go`](../pkg/controller/praxis/policy_controller.go).
 
 Conditions follow the Kubernetes `metav1.Condition` shape (`type`, `status`,
 `reason`, `message`, `observedGeneration`, `lastTransitionTime`). Reason strings
