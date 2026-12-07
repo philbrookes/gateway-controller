@@ -186,6 +186,19 @@ $ kubectl -n praxis-demo get pods -o custom-columns='NAME:.metadata.name,STARTED
 NAME                    STARTED
 demo-55ccc67cb4-b5t5j   2026-12-03T03:43:08Z   # old pod, terminating
 demo-7f555fd6f7-bwbqw   2026-12-03T03:44:27Z   # replacement pod
+```
+
+The `RollingOut` line and the two-pod listing above are timing-dependent
+snapshots: for a fast rollout like this one the transition can complete
+before you run the next command, so you may see `DeploymentReady`
+immediately and only one pod — not a sign anything went wrong. The
+confirmation that the listener change landed is the serving pod's actual
+port:
+
+```console
+$ kubectl -n praxis-demo get pod -l app.kubernetes.io/instance=demo \
+  -o jsonpath='{.items[0].spec.containers[0].ports[*].containerPort}{"\n"}'
+8081
 
 $ kubectl -n praxis-demo port-forward service/demo 18081:8081 &
 $ curl http://localhost:18081/
