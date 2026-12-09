@@ -112,12 +112,18 @@ The suite-selection rules live in `test/README.md`. This skill covers the
   `defaultMode` so a re-render matches the stored object;
   `TestReconcileProxy_UnchangedReconcileSkipsDeploymentUpdate` guards this).
   Any newly defaulted field needs the same treatment or every reconcile churns
-  an update.
+  an update. Canonical ordering is the same discipline: `sortProjections`
+  fixes file-projection order so a pure reordering of declarations — an
+  identical mount layout — does not rewrite the pod template and roll the
+  Deployment.
 - Ordering under partial failure: status may claim only completed work.
-  `PublishedRevision` is assigned after the Deployment and Service writes both
-  succeed; `DesiredRevision` records intent before them. Reference resolution
-  completes before anything is published — an unresolved reference is reported
-  in status, never published as a pod that cannot start.
+  `DesiredRevision` records intent before the writes; `PublishedRevision` is
+  assigned only after the ConfigMap, Deployment, and Service writes all
+  succeed. The policy-documents ConfigMap is published before the Deployment
+  that mounts it, and a mount-layout change prunes the superseded ConfigMap
+  pair only after the rollout converges (`pruneOrphanConfigMaps`). Reference
+  resolution completes before anything is published — an unresolved reference
+  is reported in status, never published as a pod that cannot start.
 - Stale reads: the reconciler reads a cache that lags the apiserver.
   Distinguish generation (an edit) from UID (a delete + recreate).
   `recordProxyOnPolicy` fails on UID mismatch because a policy recreated at
@@ -128,11 +134,15 @@ The suite-selection rules live in `test/README.md`. This skill covers the
   a reconcile.
 - Restart recovery: no reconcile may depend on in-memory state from a previous
   run; everything is re-derived from the cluster.
-- Multiple writers: Policy status has two writers (the policy controller owns
-  Accepted / EffectiveRevision / UsedBy; the proxy controller owns ProgrammedBy
-  / Programmed). A merge patch replaces the conditions list wholesale, so
-  cross-writer patches use `MergeFromWithOptimisticLock` and rely on the
-  workqueue retry from a fresh read.
+- Multiple writers: Policy status has two writers. The policy controller owns
+  Accepted / EffectiveRevision / UsedBy, and its prune (`pruneProgrammedBy`)
+  drops ProgrammedBy entries whose proxy no longer references the policy,
+  reporting Programmed=False/NotRendered when the list empties; the proxy
+  controller owns the positive claims — recording ProgrammedBy entries and
+  Programmed=True — because only it observes a render. A merge patch replaces
+  the conditions list wholesale, so cross-writer patches use
+  `MergeFromWithOptimisticLock` and rely on the workqueue retry from a fresh
+  read.
 - For every window where a missed update could leave stale state, **name the
   mechanism that guarantees another reconcile**: a watch mapping, an `Owns`
   trigger, a requeue poll — or the periodic resync as a last resort, said
@@ -142,23 +152,35 @@ The suite-selection rules live in `test/README.md`. This skill covers the
 
 **Trigger question:** *Which events reach the queue, what does each enqueue, and what happens on create, update, delete, and recreate?*
 
-- Inventory `For`/`Owns`/`Watches` per controller. Proxy: `For(Proxy)`,
-  `Owns(ConfigMap, Deployment, Service)`, `Watches(Policy)` with create and
-  update handlers. Policy: `For(Policy)`, `Watches(Proxy)`.
-- Deletion: a deleted Policy's tracking entries die with it, so Policy delete
-  events are not mapped. A deleted-and-recreated policy is *replaced, not
-  updated*: the replacement is announced by a create event, which is mapped
+- Inventory `For`/`Owns`/`Watches` per controller. Proxy: `For(Proxy)` with
+  an ignore-status-only update predicate (`ignoreStatusOnlyProxyUpdates`),
+  `Owns(ConfigMap, Deployment, Service)`, `Watches(Policy)` with create,
+  update, and delete handlers. Policy: `For(Policy)`, `Watches(Proxy)`.
+- Deletion: a deleted Policy's tracking entries die with it, but the proxy
+  side outlives the deletion — its published configuration still contains
+  the document and no other watch enqueues it — so Policy deletes are mapped
+  (`enqueuePolicyDeleteProxies`): referencing proxies re-render, fail on the
+  missing reference, and report `ConfigRenderError` while the last valid
+  configuration stays published. A deleted-and-recreated policy is *replaced,
+  not updated*: the replacement is announced by the create mapping
   (`enqueuePolicyCreateProxies`) so referencing proxies re-render and record
-  the new UID. The same mapping picks up proxies referencing a policy that did
-  not exist when they last rendered. An owned child's deletion triggers its
-  parent's `Owns` reconcile, which recreates it.
+  the new UID, and a delete and recreate close together collapse into one
+  reconcile that sees only the replacement. The same create mapping picks up
+  proxies referencing a policy that did not exist when they last rendered.
+  An owned child's deletion triggers its parent's `Owns` reconcile, which
+  recreates it.
 - Combined informer updates: one update can carry both a spec change
   (generation bump) and a ProgrammedBy membership change;
   `mapPolicyUpdateToProxies` evaluates the branches independently, and the
   workqueue deduplicates a proxy that lands in both.
 - Reference removal: dropping a policyRef must eventually clean ProgrammedBy
   on the old policy — including entries in other namespaces — found by listing
-  the ProgrammedBy field index, not by walking the current spec.
+  the ProgrammedBy field index (`reconcilePolicyProgrammedBy`), not by walking
+  the current spec. A gone proxy cannot clean up after itself: the policy
+  controller's prune (`pruneProgrammedBy`) drops its entries on the reconcile
+  the delete enqueues — the shared Proxy informer drops a deleted proxy
+  before distributing its delete event — and unobserved deletes heal at the
+  informer resync.
 - Count reconciles per event: a policy spec change enqueues every referencing
   proxy (index lookup); a proxy change enqueues each referenced policy. State
   the fan-out and what bounds it.
@@ -178,10 +200,13 @@ The suite-selection rules live in `test/README.md`. This skill covers the
   (`IndexPolicyRef`, `IndexProgrammedBy`) or be bounded another way. A
   full-namespace list of proxies or policies per reconcile is a defect at
   scale, even when a test at N=3 passes.
-- Duplication: a rendered proxy ConfigMap embeds every referenced policy
-  document, so N proxies referencing one policy duplicate its document N
-  times. Status duplicates too (ProgrammedBy, UsedBy grow with usage).
-  Quantify what a large tenant does to that.
+- Duplication: each proxy renders its referenced policy documents into its
+  own generated policy-documents ConfigMap, so N proxies referencing one
+  policy duplicate its document N times. The native config and the policy
+  documents are separate ConfigMaps, each size-validated against the ConfigMap
+  admission limit before publishing (`validateConfigMapSizes`). Status
+  duplicates too (ProgrammedBy, UsedBy grow with usage). Quantify what a
+  large tenant does to that.
 - Patch shape: status writes are merge patches against a single object (plus
   optimistic lock on shared policies). Never patch a list of objects where
   per-object patches are possible. Bound everything user-influenced that lands
@@ -205,23 +230,27 @@ The suite-selection rules live in `test/README.md`. This skill covers the
   status is split between two controllers (see Axis 2); Proxy status is
   single-writer. A new status field needs a named owner.
 - **Configuration publication is not runtime acknowledgement.** `Programmed`
-  (reason `ConfigPublished`) means the config reached the ConfigMap; `Ready`
-  means the Deployment rollout completed for the startup revision
+  (reason `ConfigPublished`) means the ConfigMap, Deployment, and Service
+  writes all succeeded and `PublishedRevision` was assigned; `Ready` means
+  the Deployment rollout completed for the startup revision
   (`updateReadyStatus` checks replicas, observed generation, and the
   startup-revision annotation). `DesiredRevision` records intent;
   `PublishedRevision` records completed publishes. A condition must never
-  claim runtime behaviour the controller has not observed.
+  claim runtime behaviour the controller has not observed. The full reason
+  vocabulary and what each failure path writes is documented in
+  `docs/status-reference.md` — keep that file and the code in agreement.
 - observedGeneration: every `setCondition` carries it. The policy `Programmed`
   condition reports the generation the *render consumed* — never the policy's
   current generation — because the render and the status write read the cache
   at different times, and status must not claim an unrendered generation.
-- Stale success: a success condition surviving a spec change is a defect. The
-  invariant is that every path that patches status recomputes the conditions
-  it owns; current behaviour falls short of it in places — the
-  validation-failure path sets False across all four condition types, while
-  the render-error path sets only Accepted and ResolvedRefs, leaving
-  Programmed and Ready to survive until a later reconcile. Describe the
-  current behaviour, don't assume it; state the invariant separately.
+- Stale success vs. stage-scoped retention: an invalid spec resets all four
+  conditions to False (`ValidationError`), while later failure paths write
+  only the conditions of the stages that ran and retain the rest — on a
+  render error `Programmed` and `Ready` keep describing the last valid
+  configuration still serving, each carrying the `observedGeneration` it was
+  computed for. Retention is documented design (`docs/status-reference.md`),
+  not an oversight: read conditions together with their generations, and
+  recompute every condition of every stage a path runs.
 - Concurrent patches: merge patches replace the conditions array. Two writers
   on one object need optimistic lock plus retry, or strictly disjoint fields
   and a patch shape that cannot clobber — state which, and test it.
@@ -239,7 +268,12 @@ The suite-selection rules live in `test/README.md`. This skill covers the
   cannot see delete + recreate at the same generation.
 - Garbage collection: owned children (owner ref + managed-by label) are
   collected by the cluster when the proxy goes. envtest runs no
-  kube-controller-manager, so only e2e proves cleanup.
+  kube-controller-manager, so only e2e proves cleanup. Superseded ConfigMap
+  revisions from a mount-layout change are pruned by the controller itself,
+  only once the rollout onto the kept names has converged and only among
+  managed-by-labelled objects matching the revision name bases
+  (`pruneOrphanConfigMaps` — an eager delete could remove a like-named
+  user-owned ConfigMap).
 - Finalizers: none today. If a change needs one (cross-namespace cleanup,
   external resources), the removal path must survive retries and crashes
   mid-cleanup, and an e2e scenario must cover delete-with-finalizer.
@@ -267,7 +301,11 @@ The suite-selection rules live in `test/README.md`. This skill covers the
   fields become `kubectl explain` text; describe what the field is.
 - Compatibility: the shipped versions are v1alpha1. New fields are optional
   or gated; removing or renaming a field is a migration
-  (`deprecation-and-migration`), not an edit.
+  (`deprecation-and-migration`), not an edit. The praxis layer is also a Go
+  module for downstream controllers — its exported surface is a contract,
+  compiled against `examples/praxis-core-consumer` by `make verify` (see
+  `docs/PRAXIS_CORE_IMPORT.md`); changing an exported symbol is an API
+  change.
 - Immutable fields: some are enforced at the API (the AI layer's `tenantRef`,
   `publishedName`); others are runtime facts the controller can only reject
   in status. Kubernetes makes Service IP families conditionally mutable — a
