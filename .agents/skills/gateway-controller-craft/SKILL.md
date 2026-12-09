@@ -13,10 +13,11 @@ Deployment and Service the runtime needs. Two API layers share one tree (see
 Layout in AGENTS.md): praxis (`praxis.io` Proxy and Policy — the proxy
 controller renders config, publishes children, tracks policies; the policy
 controller validates documents, computes UsedBy) and the aigateway facade
-(`aigateway.praxis.io` AIGateway and Tenant). The aigateway reconcilers
-currently only validate and patch status; lowering to praxis objects is
-target state, not current behaviour — describe what the code does today,
-not where the design is heading.
+(`aigateway.praxis.io` AIGateway and Tenant), whose AIGateway reconciler
+renders and owns a Proxy while the Tenant reconciler still only validates
+and patches status. Describe what the code does today, layer by layer —
+the facade lowers incrementally, and a claim true of one reconciler may
+not be true of the other.
 
 This skill is the **domain layer on top of the generic agent-skills**. The
 generic skills encode process (review before merge, tests as proof, spec before
