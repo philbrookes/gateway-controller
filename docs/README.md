@@ -12,6 +12,7 @@ Service the Praxis gateway runtime needs.
 | [API reference](api-reference.md) | Proxy and Policy fields, defaults, constraints; the admission-vs-controller validation split; immutability rules; generated resources. |
 | [Status reference](status-reference.md) | Every condition type and reason the controllers write, the status fields, and what status deliberately does not claim. |
 | [Operations](operations.md) | The reload/rollout/scale matrix, rollback semantics, unresolved-reference polling, RBAC footprint, security posture, known limitations. |
+| [File dependencies guide](guides/file-dependencies.md) | Worked examples for `praxis://files` references: an inline filter's upstream client certificate, and a referenced Policy's attribute file. |
 
 ## Other documentation
 

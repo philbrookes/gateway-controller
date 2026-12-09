@@ -47,9 +47,9 @@ Every reason the proxy controller writes, and what it claims:
 | `Accepted` | `True` | `Valid` | The spec passed controller validation and the native configuration rendered. |
 | `Accepted` | `False` | `ValidationError` | The spec failed controller-side validation. All four conditions are set `False` with this reason. |
 | `Accepted` | `False` | `ConfigRenderError` | Rendering the native configuration failed (for example: a referenced Policy does not exist, or an inline filter config sets a controller-reserved key). |
-| `ResolvedRefs` | `True` | `ResolvedRefs` | All references resolved: Policies during rendering, Secrets (TLS certificates, `secretEnv`) against the cluster. |
+| `ResolvedRefs` | `True` | `ResolvedRefs` | All references resolved: Policies during rendering; Secrets (TLS certificates, `secretEnv`) and file sources (the Secrets and ConfigMaps behind `praxis://files`) against the cluster. |
 | `ResolvedRefs` | `False` | `ConfigRenderError` | Rendering failed — reported here even when every reference resolves (for example, an inline filter config setting a controller-reserved key). |
-| `ResolvedRefs` | `False` | `UnresolvedRefs` | A referenced Secret is missing, lacks a required key, or cannot be read (for example, `Forbidden`). The controller requeues every 30 seconds to poll for it. |
+| `ResolvedRefs` | `False` | `UnresolvedRefs` | A referenced Secret or file source (Secret or ConfigMap behind `praxis://files`) is missing, lacks a required key, or cannot be read (for example, `Forbidden`). The controller requeues every 30 seconds to poll for it. |
 | `ResolvedRefs` | `False` | `ValidationError` | The spec failed validation (set together with the other conditions). |
 | `Programmed` | `True` | `ConfigPublished` | The ConfigMap, Deployment, and Service writes all succeeded. `publishedRevision` was assigned. |
 | `Programmed` | `False` | `ServiceFamilyConflict` | A `bindAddress` change conflicts with the IP families the existing Service retains; the change is rejected before anything is published. |
@@ -104,6 +104,11 @@ failures) are returned to the workqueue and retried with backoff.
 | `listeners` | proxy controller | Per-listener status: `name`, `chainOrder` (the chain names this listener executes, in pipeline order), and conditions. Rebuilt on each successful reconcile. |
 | `availableFilters` | — | **Not populated in this version.** No controller writes it; treat it as reserved. |
 
+These are values on the reconcile path: each is set in memory when its stage
+runs, and the stored status carries it only once that path's status patch
+succeeds — a failed or conflicted patch leaves the previously stored values
+in place.
+
 ## Policy status
 
 Policy status has **two writers**, split by field:
@@ -132,7 +137,7 @@ workqueue retries from a fresh read.
 | `Accepted` | `True` | `Valid` | The document parses as YAML. The controller does not validate policy document *semantics* — only the policy engine that loads the document can do that. |
 | `Accepted` | `False` | `InvalidDocument` | The document is not valid YAML; the message is the parse error. |
 | `Programmed` | `True` | `Rendered` | The policy's rendered filter entry — its `config_path` and typed filter options — is part of a proxy's **published** configuration. |
-| `Programmed` | `False` | `NotRendered` | No published proxy configuration renders this policy — set when the last referencing proxy dropped the reference or was deleted; either writer uses this reason, so the condition stays coherent. |
+| `Programmed` | `False` | `NotRendered` | No proxy references this policy in its desired spec — set when the last referencing proxy dropped the reference or was deleted; either writer uses this reason, so the condition stays coherent. Pruning follows the desired spec, not published configurations: if the last referencing proxy drops the reference but its replacement render fails, the entry is pruned while the last published ConfigMap still contains the policy. |
 
 A newly created Policy that no Proxy references has only an `Accepted`
 condition; `Programmed` appears once a proxy publishes a configuration that
@@ -179,13 +184,12 @@ reads them as stronger guarantees is wrong:
   configuration the runtime rejects at startup keeps `Programmed=True` while
   the pod never becomes ready (`Ready=False`, `NoReadyReplicas`).
 - **Policy `Programmed=True` does not mean the runtime loaded the policy.**
-  The rendered filter entry points at
-  `/etc/praxis/policies/{namespace}/{name}.yaml`, but delivering the documents
-  into the proxy workload is not implemented yet (tracked in
-  [#111](https://github.com/praxis-proxy/gateway-controller/issues/111)); a
-  proxy with a policy reference publishes and reports `Accepted=True` while
-  its runtime has no document to load. See
-  [Operations](operations.md#known-limitations).
+  The documents are published and mounted — the per-proxy policies ConfigMap
+  is whole-mounted at `/etc/praxis/policies`, and the rendered `config_path`
+  points into it — but the controller never observes the policy engine
+  loading them: a document the runtime rejects at startup keeps
+  `Programmed=True` while the pod fails readiness (`Ready=False`,
+  `NoReadyReplicas`). See [Operations](operations.md#known-limitations).
 - **`programmedBy` can lag a Proxy deletion the controller never observed** —
   the manager was down when it happened, or the enqueue was lost with it. The
   delete event itself prunes the entry on the reconcile it enqueues; a missed

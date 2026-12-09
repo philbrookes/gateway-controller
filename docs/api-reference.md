@@ -100,8 +100,8 @@ filterChains:
           kind: Policy
           name: token-rate-limits
         conditions:
-          - when: { pathPrefix: /v1/chat }
-          - unless: { path: /v1/chat/healthz }
+          - when: { pathPrefix: /api/v1/chat }
+          - unless: { path: /api/v1/chat/healthz }
         responseConditions:
           - when: { status: [200, 201] }
 ```
@@ -115,7 +115,7 @@ filterChains:
 | `inlineFilter` | object | — | The inline alternative to `ref`; exactly one of the two is set (CEL). Sub-fields below. |
 | `inlineFilter.type` | string | — | **Required**, non-empty. A registered Praxis filter name. |
 | `inlineFilter.config` | object | — | Free-form filter configuration, flattened beside `filter:` in the native config. May not set the controller-reserved keys `name`, `filter`, `failure_mode`, `conditions`, `response_conditions`, `config_path` (controller validation at render time). |
-| `inlineFilter.files` | list | — | Named file dependencies, addressable in `config` as `praxis://files/<name>`: each entry has a DNS-1123 `name` (unique in the list) and exactly one of `secretRef`/`configMapRef` (CEL) — a same-namespace Secret or ConfigMap, with an optional `key` selecting one data entry. The controller rewrites matching URI values in the rendered config to paths under `/var/run/praxis/filter-chains/{chain}/files/` and mounts the sources read-only; a missing source or explicitly-requested key is reported as an unresolved reference. The bare `praxis://files` root resolves to the chain's files directory. |
+| `inlineFilter.files` | list | — | Named file dependencies for this filter entry, addressable in its `config` as `praxis://files/<name>`: each entry has a DNS-1123 `name` (unique in the list) and exactly one of `secretRef`/`configMapRef` (CEL) — a same-namespace Secret or ConfigMap, with an optional `key` selecting one data entry. Resolution is per entry: `praxis://files` values in a filter's `config` resolve only against that entry's own `files` — a sibling filter's declarations do not satisfy them. The controller rewrites matching URI values to paths under `/var/run/praxis/filter-chains/{chain}/files/` and mounts the sources read-only; a missing source or explicitly-requested key is reported as an unresolved reference. The bare `praxis://files` root resolves to the chain's files directory, and only for an entry that declares files. |
 | `ref.group` / `ref.kind` | string | — | **Required**, non-empty. Only `praxis.io` / `Policy` references are resolved today; anything else fails rendering. |
 | `ref.namespace` | string | Proxy's namespace | Cross-namespace policy references are allowed. |
 | `ref.version` | string | — | Optional; not used for resolution. |
@@ -196,7 +196,7 @@ spec:
 | Field | Type | Default | Constraints |
 |---|---|---|---|
 | `document` | string | — | **Required**, non-empty. The Praxis Policy Engine document as a YAML string; [`config/samples/proxy/policy.yaml`](../config/samples/proxy/policy.yaml) shows a worked example. The controller only checks that it parses as YAML (`Accepted`); semantics are validated by the policy engine at runtime. |
-| `files` | list | — | Named file dependencies, addressable in the document as `praxis://files/<name>` — same shape and validation as [`inlineFilter.files`](#filter-entry-fields). Schema-validated only: the controller does not resolve them while policy-document delivery is pending ([#111](https://github.com/praxis-proxy/gateway-controller/issues/111)). |
+| `files` | list | — | Named file dependencies, addressable in the document as `praxis://files/<name>` — same shape and validation as [`inlineFilter.files`](#filter-entry-fields). Resolved at render time: URIs in the document are rewritten against the consuming chain's files root, so a Policy shared by several chains publishes a distinct document per chain (its `config_path` and document key are chain-prefixed). |
 | `filter.bodyAccess` | string | `"read_only"` | One of `read_only`, `read_write`. |
 | `filter.initTimeoutSeconds` | int32 | `30` | Minimum `1`. |
 | `filter.maxBufferBytes` | int64 | `10485760` | Minimum `1`. Request/response buffer ceiling in write mode. |
@@ -213,10 +213,10 @@ spec:
 
 A chain activates a Policy through a filter entry `ref`; the controller
 resolves the reference, copies the typed filter options into the rendered
-native policy filter, and points `config_path` at
-`/etc/praxis/policies/{namespace}/{name}.yaml`. Delivering the documents to
-the proxy workload is not implemented yet — see
-[Operations](operations.md#known-limitations).
+native policy filter, and points `config_path` at the mounted document —
+`/etc/praxis/policies/{namespace}_{name}.yaml` (chain-prefixed when the
+Policy declares `files`), whole-mounted from the per-proxy policies ConfigMap
+(see [generated resources](#generated-resources)).
 
 ## Validation split
 
@@ -261,8 +261,9 @@ condition says why it is not converging:
   a 30-second retry poll).
 - A declared file source that is missing or lacks an explicitly-requested
   key (`UnresolvedRefs`, with the 30-second retry poll).
-- A `praxis://files` URI that is malformed, names an undeclared file, or uses
-  the chain-root form in a chain that declares no files
+- A `praxis://files` URI that is malformed, names a file the using entry does
+  not itself declare (a sibling filter's declaration does not count), or uses
+  the chain-root form without the entry declaring any files
   (`ConfigRenderError`).
 - A `bindAddress` change that conflicts with the retained Service IP families
   (`ServiceFamilyConflict`).
@@ -297,7 +298,8 @@ The controller owns and manages, per Proxy, all in the Proxy's namespace:
 
 | Resource | Name | Notes |
 |---|---|---|
-| ConfigMap | `{proxy}-config` | Key `config.yaml` — the rendered native configuration. Mounted read-only at `/etc/praxis/config`. |
+| ConfigMap | `{proxy}-config`, or `{proxy}-config-{layout-key}` when the proxy mounts files or policy documents | Key `config.yaml` — the rendered native configuration. Mounted read-only at `/etc/praxis/config`. The layout key changes exactly when the pod-local mount layout does (the set of mounted files and policy documents), so such a change publishes under a new name and rolls the Deployment; the previous layout's ConfigMap is pruned once the rollout completes. |
+| ConfigMap | `{proxy}-policies`, or `{proxy}-policies-{layout-key}` | The rendered document of every referenced Policy, one key per document (`{namespace}_{name}.yaml`; chain-prefixed for file-referencing policies). Whole-mounted read-only at `/etc/praxis/policies`, where the rendered policy filter's `config_path` points. Document edits update the ConfigMap in place — a hot reload, no rollout. |
 | Deployment | `{proxy}` | One `praxis` container running `praxis --config /etc/praxis/config/config.yaml`. Pod template annotation `praxis.io/startup-revision` changes only for restart-requiring settings. |
 | Service | `{proxy}` | One port per listener (port name = listener name, `targetPort` by name). |
 

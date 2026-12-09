@@ -32,16 +32,22 @@ Notes:
   volume to running pods on its own schedule, so a hot reload is not
   immediate. The e2e suite allows four minutes for the propagation plus
   reload.
-- A filter-chain change during a rollout applies to the replacement pods at
-  startup and to surviving pods via hot reload.
+- A filter-chain change during a **startup-revision** rollout applies to the
+  replacement pods at startup and to surviving pods via hot reload — the
+  ConfigMap name is unchanged. During a **layout** rollout it does not reach
+  surviving pods: they still mount the previous layout's ConfigMap, which the
+  controller no longer updates, so they keep the old configuration until
+  replaced.
 - Bad configuration at startup prevents the pod becoming ready: the readiness
   probe (a TCP connect against a listener the kubelet can reach) only passes
   once Praxis has bound its listeners. A failed **hot** reload leaves Praxis
   serving its previous configuration.
-- Policy *document* content does not change the rendered ConfigMap — the
-  rendered entry points at the document's mount path — so document edits
-  propagate only when document delivery is implemented (see
-  [known limitations](#known-limitations)).
+- Policy *document* content does not change the rendered config or the
+  Deployment: the documents ConfigMap keeps its name across content edits and
+  is updated in place, so the mounted projection carries the edit to running
+  pods — a hot reload, like filter-chain content. A change in the *set* of
+  referenced policies is a mount-layout change: new ConfigMap names and a
+  rollout.
 
 ## Rollback
 
@@ -55,7 +61,12 @@ restart-requiring changes roll out replacement pods.
 A Deployment rollback (`kubectl rollout undo`) is **not** a configuration
 rollback: it only returns the pod template, while the live ConfigMap still
 carries the current rendered configuration. Replacement pods started by a
-Deployment rollback load the *current* config. Restore the Proxy spec instead.
+Deployment rollback load the *current* config. After a layout-keyed rollout
+it is worse: the controller prunes the previous layout's ConfigMaps once the
+rollout completes, so the undone template can reference a ConfigMap that no
+longer exists — its replacement pods cannot mount any configuration.
+Reconciliation restores the controller's template on the next event. Restore
+the Proxy spec instead.
 
 ## Unresolved references
 
@@ -200,19 +211,12 @@ limit on a rune boundary.
 
 Current behavior, tracked in issues — documented as-is, not promised:
 
-- **Policy documents are not delivered to the proxy workload**
-  ([#111](https://github.com/praxis-proxy/gateway-controller/issues/111)).
-  A proxy with a policy reference renders and publishes its configuration
-  (`Accepted=True`, `Programmed=True`, and the policy reports the proxy in
-  `programmedBy`), but the runtime has no document to load, so the pod never
-  becomes ready. Until this lands, use inline filters for runnable proxies
-  (`config/samples/proxy/proxy.yaml` documents the same caveat).
-- **`Policy.spec.files` are accepted but not acted on**
+- **File sources are same-namespace only**
   ([#93](https://github.com/praxis-proxy/gateway-controller/issues/93)).
-  Inline-filter `files` are fully wired — resolved, mounted, and rewritten
-  (see the [reload matrix](#configuration-changes-the-reload-matrix)) — but
-  policy documents are not delivered to the proxy workload yet, so file
-  references declared on a Policy are not resolved. Later phases of the
+  Inline-filter `files` and Policy `files` are fully wired — resolved,
+  mounted, and rewritten (see the [reload matrix](#configuration-changes-the-reload-matrix)) —
+  but only against Secret and ConfigMap sources in the proxy's own
+  namespace. Later phases of the
   [plan](https://github.com/praxis-proxy/gateway-controller/blob/main/docs/planning/core-file-references-plan.md)
   add cross-namespace sources and revision reuse.
 - **Filter types are not validated against the Praxis build**
@@ -225,9 +229,10 @@ Current behavior, tracked in issues — documented as-is, not promised:
 ## Scaling notes
 
 - A rendered proxy ConfigMap embeds the rendered entry of every referenced
-  policy (its typed filter options; the documents themselves are not yet
-  delivered), so N proxies referencing one policy duplicate its rendered
-  options N times. `usedBy`/`programmedBy` grow with usage on the policy
+  policy (its typed filter options), and the per-proxy policies ConfigMap
+  embeds a copy of each referenced document, so N proxies referencing one
+  policy duplicate its rendered options and its document N times.
+  `usedBy`/`programmedBy` grow with usage on the policy
   side.
 - N proxies referencing one popular policy each patch that policy's status;
   optimistic-lock conflicts convert to workqueue retries. A policy

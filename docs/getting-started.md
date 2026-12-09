@@ -59,10 +59,9 @@ below is identical from here on.
 ## 2. Run your first Proxy
 
 A Proxy needs an image, at least one listener, and at least one filter chain.
-Until Policy document delivery lands
-([#111](https://github.com/praxis-proxy/gateway-controller/issues/111)),
-runnable proxies use **inline filters** — this example answers every request
-with a fixed response:
+This example answers every request with a fixed response; a referenced
+Policy works too (see [section 8](#8-reference-a-policy)) — the inline
+filter keeps the first example minimal:
 
 ```console
 $ kubectl create namespace praxis-demo
@@ -192,12 +191,12 @@ The `RollingOut` line and the two-pod listing above are timing-dependent
 snapshots: for a fast rollout like this one the transition can complete
 before you run the next command, so you may see `DeploymentReady`
 immediately and only one pod — not a sign anything went wrong. The
-confirmation that the listener change landed is the serving pod's actual
-port:
+confirmation that the listener change landed is the port the Deployment's
+pod template declares:
 
 ```console
-$ kubectl -n praxis-demo get pod -l app.kubernetes.io/instance=demo \
-  -o jsonpath='{.items[0].spec.containers[0].ports[*].containerPort}{"\n"}'
+$ kubectl -n praxis-demo get deployment demo \
+  -o jsonpath='{.spec.template.spec.containers[0].ports[*].containerPort}{"\n"}'
 8081
 
 $ kubectl -n praxis-demo port-forward service/demo 18081:8081 &
@@ -224,7 +223,10 @@ $ kubectl -n praxis-demo get proxy demo -o jsonpath='{.status.servingReplicas}{"
 ## 7. Break a reference: unresolved refs and the 30-second poll
 
 Referenced Secrets are not watched, so their (re)appearance cannot trigger
-a reconcile — the controller polls for them. (Policies are watched: a
+a reconcile. While a reference is unresolved, the reconcile polls for it
+every 30 seconds; once a reconcile succeeds the polling stops, so a Secret
+deleted afterwards is not noticed until another event triggers a reconcile —
+`ResolvedRefs=True` goes stale in the meantime. (Policies are watched: a
 Policy's creation, edit, or deletion enqueues the proxies referencing it.)
 Create a Proxy whose `secretEnv` points at a Secret that does not exist
 yet:
@@ -264,12 +266,18 @@ Accepted      True   Valid           Proxy specification is valid
 ResolvedRefs  False  UnresolvedRefs  secretEnv "DEMO_TOKEN": secret "demo-credentials" not found
 ```
 
-Nothing is published while a reference is unresolved. Create the Secret and
-the proxy converges on the next poll (within 30 seconds):
+Nothing is published while a reference is unresolved. Create the Secret
+and the next poll (within 30 seconds) resolves the reference and publishes
+the children; workload readiness then follows on its own schedule — image
+pull, scheduling, startup — so wait for it separately rather than expecting
+it with the poll:
 
 ```console
 $ kubectl -n praxis-demo create secret generic demo-credentials --from-literal=token=sekrit
 secret/demo-credentials created
+
+$ kubectl -n praxis-demo wait --for=condition=Ready proxy/secret-demo --timeout=180s
+proxy.praxis.io/secret-demo condition met
 
 $ kubectl -n praxis-demo get proxy secret-demo -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\n"}{end}'
 Accepted      True  Valid
@@ -285,12 +293,13 @@ logs, or the rendered configuration. See
 ## 8. Reference a Policy
 
 A Policy carries a Praxis Policy Engine document. The controller resolves
-the reference, renders the native policy filter pointing at
-`/etc/praxis/policies/{namespace}/{name}.yaml`, and records the proxy on the
-policy's `programmedBy`. The shipped samples
-(`config/samples/proxy/{proxy,policy}.yaml`) demonstrate the full API shape;
-they are schema demonstrations, not runnable configurations (they reference
-Secrets that do not exist in your cluster):
+the reference, renders the native `policy` filter, publishes the document
+into a per-proxy ConfigMap whole-mounted read-only at `/etc/praxis/policies`,
+and points the filter's `config_path` at the mounted file. The shipped
+samples (`config/samples/proxy/{proxy,policy}.yaml`) demonstrate the full API
+shape; they are schema demonstrations, not runnable configurations — they
+reference Secrets that do not exist in your cluster, and the sample
+document's shape is not accepted by the pinned runtime version:
 
 ```console
 $ kubectl create namespace praxis-system
@@ -302,14 +311,25 @@ proxy.praxis.io/ai-gateway created
 
 $ kubectl -n praxis-system get proxy ai-gateway -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'
 Accepted      True   Valid           Proxy specification is valid
-ResolvedRefs  False  UnresolvedRefs  listener "https": TLS certificate secret "gateway-tls" not found; secretEnv "OPENAI_API_KEY": secret "llm-credentials" not found; ...
+ResolvedRefs  False  UnresolvedRefs  listener "https": TLS certificate secret "gateway-tls" not found; secretEnv "OPENAI_API_KEY": secret "llm-credentials" not found; secretEnv "ANTHROPIC_API_KEY": secret "llm-credentials" not found
 ```
 
-A minimal proxy referencing the policy (no missing secrets) shows where the
-policy path stands today:
+A runnable example needs a document the runtime accepts, so create a
+minimal Policy and a proxy referencing it (the terminal inline filter gives
+the chain a response):
 
 ```console
 $ cat <<'EOF' | kubectl apply -f -
+apiVersion: praxis.io/v1alpha1
+kind: Policy
+metadata:
+  name: demo-guard
+  namespace: praxis-system
+spec:
+  document: |
+    engine_settings:
+      dispatch: policy
+---
 apiVersion: praxis.io/v1alpha1
 kind: Proxy
 metadata:
@@ -320,57 +340,99 @@ spec:
   filterChains:
     - name: main
       filters:
-        - name: guardrails
+        - name: guard
           ref:
             group: praxis.io
             kind: Policy
-            name: llm-guardrails
+            name: demo-guard
+        - name: reply
+          inlineFilter:
+            type: static_response
+            config:
+              status: 200
+              body: "guarded"
   listeners:
     - name: http
       port: 8080
       filterChains: [main]
 EOF
+policy.praxis.io/demo-guard created
 proxy.praxis.io/policy-demo created
 
-$ kubectl -n praxis-system get proxy policy-demo -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'
-Accepted      True  Valid           Proxy specification is valid
-ResolvedRefs  True  ResolvedRefs    All references resolved
-Programmed    True  ConfigPublished Configuration rendered to ConfigMap
-Ready         False NoReadyReplicas 0/1 replicas ready
+$ kubectl -n praxis-system wait --for=condition=Ready proxy/policy-demo --timeout=180s
+proxy.praxis.io/policy-demo condition met
+
+$ kubectl -n praxis-system get proxy policy-demo -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\n"}{end}'
+Accepted      True   Valid
+ResolvedRefs  True   ResolvedRefs
+Programmed    True   ConfigPublished
+Ready         True   DeploymentReady
 ```
 
-`Ready` never becomes `True` here, and that is the current, honest state of
-the policy path: **the rendered configuration publishes, but the policy
-document is not yet delivered into the proxy's container**, so the runtime
-cannot start (it crash-loops on the missing file):
+The proxy converges: the document is published and mounted. Because the pod
+mounts policy documents, the children are layout-keyed (see the
+[API reference](api-reference.md#generated-resources)):
 
 ```console
-$ kubectl -n praxis-system logs deployment/policy-demo | tail -1
-ERROR praxis::server: fatal error; exiting error=policy: failed to read config_path /etc/praxis/policies/praxis-system/llm-guardrails.yaml: No such file or directory (os error 2)
+$ kubectl -n praxis-system get configmaps
+NAME                                DATA   AGE
+policy-demo-config-148d87a9518f     1      6s
+policy-demo-policies-148d87a9518f   1      6s
+
+$ kubectl -n praxis-system get cm policy-demo-policies-148d87a9518f -o jsonpath='{.data}'
+{"praxis-system_demo-guard.yaml":"engine_settings:\n  dispatch: policy\n"}
+
+$ kubectl -n praxis-system exec deployment/policy-demo -- ls /etc/praxis/policies/
+praxis-system_demo-guard.yaml
 ```
 
-Document delivery is tracked in
-[#111](https://github.com/praxis-proxy/gateway-controller/issues/111). Until
-it lands, use inline filters for runnable proxies.
+and the rendered filter reads exactly that file:
 
-The policy side of the bookkeeping is live, and shows the difference between
-`usedBy` (spec references) and `programmedBy` (published renders):
+```console
+$ kubectl -n praxis-system get cm policy-demo-config-148d87a9518f -o jsonpath='{.data.config\.yaml}' | grep config_path
+  - config_path: /etc/praxis/policies/praxis-system_demo-guard.yaml
+
+$ kubectl -n praxis-system port-forward service/policy-demo 18082:8080 &
+$ curl http://localhost:18082/
+guarded
+```
+
+Editing the Policy's document is a hot reload, like filter-chain content:
+the policies ConfigMap keeps its name and is updated in place, and the
+mounted projection carries the edit to running pods — no rollout, no
+restart. The layout key covers the *set* of mounted documents, not their
+content, so only adding or dropping a referenced policy rolls the
+Deployment.
+
+The policy side of the bookkeeping shows the difference between `usedBy`
+(spec references) and `programmedBy` (published renders):
 
 ```console
 $ kubectl -n praxis-system get policy llm-guardrails -o jsonpath='{.status}' | jq
 {
   "conditions": [
+    { "type": "Accepted", "status": "True", "reason": "Valid", ... }
+  ],
+  "effectiveRevision": "7d31852c4f79",
+  "usedBy": ["praxis-system/ai-gateway"]
+}
+
+$ kubectl -n praxis-system get policy demo-guard -o jsonpath='{.status}' | jq
+{
+  "conditions": [
     { "type": "Accepted",   "status": "True", "reason": "Valid",    ... },
     { "type": "Programmed", "status": "True", "reason": "Rendered", ... }
   ],
-  "effectiveRevision": "7d31852c4f79",
+  "effectiveRevision": "564425de5156",
   "programmedBy": ["praxis-system/policy-demo"],
-  "usedBy": ["praxis-system/ai-gateway", "praxis-system/policy-demo"]
+  "usedBy": ["praxis-system/policy-demo"]
 }
 ```
 
-`ai-gateway` is in `usedBy` (its spec references the policy) but not in
-`programmedBy` (its unresolved secrets keep it unpublished).
+`llm-guardrails` is in `usedBy` on the strength of `ai-gateway`'s spec
+reference, but has no `Programmed` condition at all: `ai-gateway` is
+unpublished (its secrets are unresolved), so no published configuration
+renders it. `demo-guard` is both referenced and rendered.
 
 ## 9. What you cannot change: Service IP families
 
@@ -390,8 +452,15 @@ Ready         True  DeploymentReady 2/2 replicas ready     # from the last succe
 ```
 
 The message names the two ways out: revert the `bindAddress`, or delete the
-Service to reallocate. Note `Ready` keeps its previous value on this path —
-see the [status reference](status-reference.md#what-each-failure-path-writes).
+Service to reallocate. Deleting the Service only helps on a cluster whose
+Service CIDR can allocate the requested family — this walkthrough's cluster
+is single-stack IPv4, where an IPv6 reallocation is impossible and reverting
+the `bindAddress` is the only way out. On a dual-stack cluster
+(`kubectl -o jsonpath='{.spec.ipFamilies}'` on any Service reports what it
+allocates), deleting the Service re-allocates addresses and interrupts
+traffic while it is recreated, so it is the heavier path either way. Note
+`Ready` keeps its previous value on this path — see the
+[status reference](status-reference.md#what-each-failure-path-writes).
 
 ## 10. Clean up
 
