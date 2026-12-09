@@ -13,7 +13,10 @@ Deployment and Service the runtime needs. Two API layers share one tree (see
 Layout in AGENTS.md): praxis (`praxis.io` Proxy and Policy — the proxy
 controller renders config, publishes children, tracks policies; the policy
 controller validates documents, computes UsedBy) and the aigateway facade
-(`aigateway.praxis.io` AIGateway and Tenant) that lowers to it.
+(`aigateway.praxis.io` AIGateway and Tenant). The aigateway reconcilers
+currently only validate and patch status; lowering to praxis objects is
+target state, not current behaviour — describe what the code does today,
+not where the design is heading.
 
 This skill is the **domain layer on top of the generic agent-skills**. The
 generic skills encode process (review before merge, tests as proof, spec before
@@ -332,14 +335,15 @@ Suite selection per `test/README.md`:
 - **Unit (fake client):** pure logic — renderers, status computation, mapping
   funcs. Cannot prove apiserver defaulting, CEL validation, patch-conflict
   semantics, watch delivery, or garbage collection.
-- **Integration (envtest — real apiserver + etcd, no controllers):** schema
-  and CEL validation, defaulting read-back, controller reconciliation logic,
-  all controllers together in one environment. Service ClusterIP and NodePort
-  allocation are provable here — both happen in the API server's service
-  storage, which envtest runs. Cannot prove garbage collection (no
-  kube-controller-manager), Deployment status progression (status must be
-  hand-set), RBAC enforcement (cluster-admin), kubelet probes, or actual
-  traffic delivery.
+- **Integration (envtest — real apiserver + etcd, this repo's controllers
+  running, no kube-controller-manager):** schema and CEL validation,
+  defaulting read-back, controller reconciliation logic, all controllers
+  together in one environment (`AddToManager` for both layers, then
+  `mgr.Start`). Service ClusterIP and NodePort allocation are provable here
+  — both happen in the API server's service storage, which envtest runs.
+  Cannot prove garbage collection (no kube-controller-manager), Deployment
+  status progression (status must be hand-set), RBAC enforcement
+  (cluster-admin), kubelet probes, or actual traffic delivery.
 - **E2E (kind, manager as it ships):** RBAC, cleanup and GC, finalizers, real
   rollouts, traffic actually served, config changes reaching the runtime (hot
   reload).
@@ -350,7 +354,8 @@ Rules:
   is a defect the status alone will not catch.
 - A field the controller never reads belongs in the CRD tests, not the
   controller tests.
-- Run `make test-unit` and `make test-integration` for any change here;
+- Run `make test-unit` and `make test-integration` for any code or manifest
+  change here — documentation and issue work needs no Go suite;
   `make test-e2e` needs a cluster (`make kind-up` first).
 - Explicitly name what the chosen suite cannot prove. If an unprovable
   behaviour matters, an e2e scenario must cover it — or the gap is recorded
