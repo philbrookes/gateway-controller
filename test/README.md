@@ -205,10 +205,22 @@ specs assert the published config preserved the reference chains' filter
 order, settings, and conditions — and that every `praxis://files/…`
 reference and service-account token projection resolved to a mounted file
 with the expected content, readable by the runtime user, checked inside the
-container via `pods/exec`. What the filters then do to traffic is out of
-scope; startup and initialization are the contract. Design notes, the
-fixture-by-fixture upstream citations, and the proxy-mode adaptations forced
-on the references live in
+container via `pods/exec`.
+
+Each route is then served end to end against a mocked upstream: every spec
+deploys a mock echo backend answering Chat Completions, Anthropic Messages,
+and passthrough requests with canned documents that embed the request it
+served, and the guardrail spec's NeMo Service selects a TLS mock answering
+every guardrail check with the pass verdict. The specs drive a request
+through each proxy from an ephemeral curl pod and assert the caller-visible
+answer — proving the model resolver rewrites the body model, the Messages
+translation pair round-trips, each overlay candidate is selected with its
+provider credential injected and the caller's own credentials stripped, and
+both guardrail phases call out over TLS presenting the projected
+service-account token. Canned answers embed what the upstream saw, and the
+mock's pod log doubles as a request journal where translated answers drop
+the echo. Design notes, the fixture-by-fixture upstream citations, and the
+proxy-mode adaptations forced on the references live in
 [docs/planning/issue-94-ai-gateway-e2e.md](../docs/planning/issue-94-ai-gateway-e2e.md).
 
 These fixtures run the AI Praxis build, pinned by digest
@@ -223,6 +235,19 @@ podman save ghcr.io/praxis-proxy/ai@sha256:4b3083540584114588a792e2d5024d560eb54
 kind load image-archive /tmp/praxis-ai.tar --name gateway-controller-dev
 ```
 
+The mocked backends run a pinned Python 3.13 Alpine image
+(`mockImageDigest` in the test file; `E2E_MOCK_IMAGE` overrides it, and
+`make test-e2e` sets it). Pre-load it the same way, then tag the digest
+repository so kubelet image pulls by digest resolve locally:
+
+```console
+podman save docker.io/library/python:3.13-alpine -o /tmp/mock-python.tar
+kind load image-archive /tmp/mock-python.tar --name gateway-controller-dev
+podman exec gateway-controller-dev-control-plane \
+    ctr -n k8s.io images tag --force docker.io/library/python:3.13-alpine \
+    docker.io/library/python@sha256:6bc28f6cfba85a85d34966da658f646347947ed5b8d39bfc66360dc7c4ea19fd
+```
+
 Run the scenario alone:
 
 ```console
@@ -231,9 +256,11 @@ make test-e2e GINKGO_FLAGS="--focus 'AI Gateway Controller filter chains'"
 ```
 
 `hack/demo-ai-gateway-filters.sh` performs the same story with plain
-kubectl — create the fixture dependencies, apply the four Proxies, wait for
-readiness, and print each `config.yaml` the controller generated — for
-demoing the configuration without the test suite.
+kubectl — create the fixture dependencies, deploy the mocked backends,
+apply the four Proxies, wait for readiness, print each `config.yaml` the
+controller generated, and exercise every route against its mocked upstream
+with the same request proofs (`DEMO_SKIP_REQUESTS=1` stops after the
+configuration) — for demoing the configuration without the test suite.
 
 ## Test Execution
 

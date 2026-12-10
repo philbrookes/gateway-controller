@@ -19,10 +19,13 @@ filter order, settings, and conditions, and that every file reference
 resolved to a mounted file with the expected content, readable by the
 runtime user.
 
-Out of scope (per the issue): traffic correctness, translation behaviour,
-authentication, rate limiting, guardrail enforcement, hot reload, credential
-rotation. Startup and initialization are the contract; what the filters then
-do to requests is other suites' business.
+The issue recorded traffic correctness out of scope, but by owner direction
+the scenario now proves route serving as well: every route terminates in a
+mocked upstream backend (section below), and the specs drive a request
+through each proxy, asserting the answer each chain produced. What stays out
+of scope is the part mocks cannot prove: authentication against real
+providers (the fake credentials stop at the mock), rate limiting, guardrail
+enforcement beyond the pass path, hot reload, and credential rotation.
 
 ## Fixtures and provenance
 
@@ -41,7 +44,7 @@ later upstream change can be diffed against the pinned sources:
 ### Forced adaptations
 
 The reference configs render an Envoy ExtProc server; through the Core API
-the same filters deploy as a Praxis proxy serving listeners itself. Three
+the same filters deploy as a Praxis proxy serving listeners itself. Six
 adaptations follow, each documented at its fixture in the test file:
 
 1. **The extproc `server` blocks are dropped.** grpc/health/metrics
@@ -59,6 +62,32 @@ adaptations follow, each documented at its fixture in the test file:
    `openai_chat_completions_to_anthropic`: the pinned proxy-mode build
    rejects it as an unknown field; the filter's presence enables
    translation.
+4. **Every chain gains a routing tail: a `router` plus `load_balancer`
+   pointing at the mocked echo backend.** The reference deployments route
+   through Envoy's own cluster configuration; a proxy-mode chain must carry
+   its route and upstream itself. The ExternalModel chain needs only the
+   `load_balancer` — `intelligent_route` already sets the routing context to
+   the "external-model" cluster both overlay candidates name.
+5. **The ExternalModel chain's identity guard drops `authorization` and
+   `x-api-key` from its removal list.** In the pinned proxy-mode build a
+   `headers` filter's `request_remove` entries apply as deferred removals
+   at upstream dispatch — after later filters' additions — so a guard
+   ahead of `credential_inject` erases the injected provider credential.
+   `credential_inject` removes the caller's credential headers itself, so
+   the guard keeps only the MaaS identity headers and the caller's
+   credentials still never reach the upstream. The shared post-auth and
+   guardrail chains keep the full list: no filter re-adds those headers, so
+   the deferred removal is the intended strip. (Established by isolating
+   the behaviour in a podman lab running the pinned build against variants
+   of the rendered fixture config.)
+6. **The guardrail chain gains an `ai_operation` filter ahead of its
+   `ai_guardrails` pair.** Proxy-mode `ai_guardrails` extracts request and
+   response messages through the operation identity an `ai_operation`
+   filter publishes; without one it fails closed ("request extraction
+   requires an ai_operation match"). Envoy's ExtProc protocol carried the
+   identity instead, which is why the reference chain needs none — and
+   upstream's own nemo-guardrails example runs `ai_operation` first, so
+   the ordering is upstream-sourced, not invented.
 
 ## Why a different runtime image
 
@@ -121,22 +150,73 @@ independent canonicalizer and against a live-validated envelope document.
 The runtime's own init-time recheck remains the execution backstop: a
 drifted builder yields a proxy that fails in status, loudly.
 
+## Mocked upstream backends and route serving
+
+Every route terminates in a mocked upstream so the specs can prove responses
+are served as expected. Two backends run one shared script (`mockScript` in
+the test file, byte-identical to the script the demo deploys — the const was
+extracted from the demo's heredoc programmatically and re-diffed against it;
+keep the two in sync):
+
+- an **echo backend** (Service `mock-echo`, port 8080): plain HTTP,
+  recording every request (method, path, headers, body) into the response
+  it answers with — POST `/v1/chat/completions` gets a canned OpenAI Chat
+  Completion, POST `/v1/messages` a canned Anthropic Messages response,
+  anything else a generic echo. Every canned body embeds the recorded
+  request under `_request`, so a client-side parse proves both directions
+  at once: what the caller received and what the upstream saw.
+- a **NeMo stand-in** (Deployment `nemo-mock`, port 8443, TLS): the
+  fixture's NeMo Service selects its pods, and every request is answered
+  with the pass verdict contract `{"status":"passed","content":"safe"}`.
+
+Both mock containers also log every request as one JSON line, so pod logs
+double as a request journal — the fallback proof where translated answers
+drop the `_request` echo (the anthropic candidate's journal record shows the
+translated `/v1/messages` request with the candidate's api key and content
+blocks) and the record of the guardrail callouts (`/v1/checks` with the
+projected service-account JWT presented as a bearer).
+
+What each route's request proves:
+
+| Fixture | Request | Proves |
+| --- | --- | --- |
+| pre-auth | Chat Completions with a publisher-ID body model | the echo backend answers; the resolver rewrote the body model to the short name; the promoted routing header is not forwarded upstream |
+| post-auth | Anthropic Messages call | a Messages-shaped answer came back (translation pair round-trip); upstream saw a chat request with the flattened content (journal) |
+| post-auth | POST to `/v1/anything` with caller credentials | the generic echo answers; the guard stripped `authorization`/`x-api-key`/`x-maas-username` before the upstream |
+| external-model | Chat Completions selecting the openai candidate | the injected `Bearer sk-openai-fixture-token` reached the upstream; no `x-api-key`; the caller's own credentials never arrived |
+| external-model | Chat Completions selecting the anthropic candidate | the answer came back as a Chat Completion with the Messages handler's canned text and merged usage; the journal shows the `/v1/messages` request with the anthropic api key and translated body |
+| guardrails | Chat Completions | the answer round-tripped through both guardrail phases; both callouts presented the projected JWT as a bearer over TLS |
+
+The mock backends run a pinned Python 3.13 Alpine image
+(`E2E_MOCK_IMAGE`, set by `make test-e2e`; pre-load instructions in
+`test/README.md`), and requests originate from the suite's pinned curl image
+in ephemeral client pods — the deterministic capture pattern the demo uses
+(create detached, wait for terminal phase, read through `pods/log`).
+
 ## Verification
 
 - The scenario runs under `make test-e2e` and is the only suite that can
   prove this contract: config publication + rollout + runtime
-  initialization + in-pod file readability are all live-cluster behaviour.
-- It cannot prove what the filters do to traffic; those behaviours stay out
-  of scope per the issue.
+  initialization + in-pod file readability + request serving are all
+  live-cluster behaviour.
+- What it cannot prove is everything beyond the mocks: real-provider
+  authentication (the fake credentials stop at the mock), rate limiting,
+  guardrail verdict enforcement beyond the pass path, hot reload, and
+  credential rotation.
 - Diagnostics on failure come from the scenario's `dumpProxyDiagnostics`
   wiring plus the spec assertions themselves: Proxy status and revisions,
-  the published config document, pod events, and startup logs.
+  the published config document, pod events, and startup logs — and on the
+  traffic path, the failing assertion quotes the raw answer the proxy
+  produced, while the mock journals hold the upstream-side evidence.
 
 ## Demo
 
 `hack/demo-ai-gateway-filters.sh` generates the same configuration story
 with plain kubectl: it creates the fixture resources in one namespace —
 secrets, the routing-overlay ConfigMap (digest computed with the same
-formula), the NeMo caller identity and CA — applies the four Proxies, waits
-for readiness, and prints each rendered `config.yaml` from the ConfigMap the
-controller published. It exists to demo a scenario, not to replace the spec.
+formula), the NeMo caller identity and CA, the mocked backends — applies
+the four Proxies, waits for readiness, prints each rendered `config.yaml`
+from the ConfigMap the controller published, and exercises every route
+against its mocked upstream with the same request proofs
+(`DEMO_SKIP_REQUESTS=1` stops after the configuration). It exists to demo
+a scenario, not to replace the spec.
