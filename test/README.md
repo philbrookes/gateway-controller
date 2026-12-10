@@ -189,6 +189,52 @@ healthy chain. A watcher that fails at startup never recovers until the pod
 restarts; a polling fallback for that failure belongs to the Praxis runtime,
 not this controller.
 
+### The AI Gateway filter-chain fixtures
+
+`proxy_ai_gateway_chains_test.go` proves the Core API renders usable Praxis
+configuration for the filter chains a downstream controller — the AI Gateway
+Controller, pinned at revision
+`b7e45abfdda77f768bc65453190bd4e5830435f5` — deploys for its users
+([#94](https://github.com/praxis-proxy/gateway-controller/issues/94)):
+four fixtures (the pre-auth `bbr` chain, the shared post-auth `ipp` chain
+with Anthropic translation, the ExternalModel chain with its routing overlay
+and provider credentials, and the NeMo guardrail chain with its caller token
+and service CA) each deploy a real Proxy, wait for a fresh pod to load the
+generated config, finish filter initialization, and report `Ready`; then the
+specs assert the published config preserved the reference chains' filter
+order, settings, and conditions — and that every `praxis://files/…`
+reference and service-account token projection resolved to a mounted file
+with the expected content, readable by the runtime user, checked inside the
+container via `pods/exec`. What the filters then do to traffic is out of
+scope; startup and initialization are the contract. Design notes, the
+fixture-by-fixture upstream citations, and the proxy-mode adaptations forced
+on the references live in
+[docs/planning/issue-94-ai-gateway-e2e.md](../docs/planning/issue-94-ai-gateway-e2e.md).
+
+These fixtures run the AI Praxis build, pinned by digest
+(`praxisAIImageDigest` in the test file): the suite's default image is the
+core proxy build, which rejects the AI Gateway filter types as unknown.
+`PRAXIS_AI_IMAGE` overrides the pin, mirroring the `PRAXIS_IMAGE`
+convention. The kind node pulls the image from the registry on first use (it
+is large); to pre-load it into an existing cluster instead:
+
+```console
+podman save ghcr.io/praxis-proxy/ai@sha256:4b3083540584114588a792e2d5024d560eb54b9579ac700ee46eebb457be682e -o /tmp/praxis-ai.tar
+kind load image-archive /tmp/praxis-ai.tar --name gateway-controller-dev
+```
+
+Run the scenario alone:
+
+```console
+make kind-up
+make test-e2e GINKGO_FLAGS="--focus 'AI Gateway Controller filter chains'"
+```
+
+`hack/demo-ai-gateway-filters.sh` performs the same story with plain
+kubectl — create the fixture dependencies, apply the four Proxies, wait for
+readiness, and print each `config.yaml` the controller generated — for
+demoing the configuration without the test suite.
+
 ## Test Execution
 
 ```bash
