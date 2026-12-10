@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
+	"k8s.io/client-go/rest"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -27,6 +28,9 @@ func praxisImage() string {
 var (
 	k8sClient  client.Client
 	coreClient coreclient.CoreV1Interface
+	// restConfig is the cluster configuration the specs use for streaming
+	// requests the typed client cannot express, such as pod exec.
+	restConfig *rest.Config
 )
 
 func TestE2E(t *testing.T) {
@@ -38,6 +42,7 @@ func TestE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("e2e requires a cluster: run `make kind-up` first: %v", err)
 	}
+	restConfig = cfg
 
 	k8sClient, err = client.New(cfg, client.Options{Scheme: utils.NewScheme(t)})
 	if err != nil {
