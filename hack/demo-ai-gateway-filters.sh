@@ -1,56 +1,376 @@
 #!/usr/bin/env bash
-# Demo: generate the AI Gateway Controller's Praxis configuration through
-# the Core API (issue #94).
+# Guided demo: the AI Gateway Controller filter chains, end to end (issue
+# #94).
 #
-# This script deploys the four AI Gateway filter-chain fixtures — the pre-auth
-# "bbr" chain, the shared post-auth "ipp" chain with Anthropic translation,
-# the ExternalModel chain with its routing overlay and provider credentials,
-# and the NeMo guardrail chain with the caller token and service CA — as real
-# Proxy resources in one namespace, waits until every proxy reports Ready
-# (a fresh Praxis pod loaded the generated config and completed filter
-# initialization), then prints each generated config.yaml the controller
-# published.
+# This script walks a presenter through the whole story. It creates a kind
+# cluster — or reuses one that already exists, or rides the current kubectl
+# context — makes sure the gateway-controller manager is deployed, deploys
+# the four AI Gateway filter-chain fixtures — the pre-auth "bbr" chain, the
+# shared post-auth "ipp" chain with Anthropic translation, the ExternalModel
+# chain with its routing overlay and provider credentials, and the NeMo
+# guardrail chain with the caller token and service CA — as real Proxy
+# resources in one namespace, waits until every proxy reports Ready (a
+# fresh Praxis pod loaded the generated config and completed filter
+# initialization), prints each generated config.yaml the controller
+# published, and drives one request through every route.
 #
-# Every route then terminates in a mocked upstream backend, so the demo also
-# proves responses are served as expected: a mock "echo" backend returns
-# canned Chat Completions and Anthropic Messages documents that embed the
-# request they answered, and a mock TLS NeMo service answers every guardrail
-# check with the "passed" verdict. A one-shot curl client drives one request
-# through each route and asserts the caller-visible response: the translated
-# round trips, the resolver's short-model rewrite, the injected provider
-# credentials, the stripped caller credentials, and the guarded callout
-# carrying the projected service-account token.
+# Every route terminates in a mocked upstream backend, so the demo proves
+# responses are served as expected: a mock "echo" backend returns canned
+# Chat Completions and Anthropic Messages documents that embed the request
+# they answered, and a mock TLS NeMo service answers every guardrail check
+# with the "passed" verdict. Each proof asserts the caller-visible response:
+# the translated round trips, the resolver's short-model rewrite, the
+# injected provider credentials, the stripped caller credentials, and the
+# guarded callout carrying the projected service-account token.
+#
+# The walkthrough pauses between stages — press Enter to continue — and
+# prompts for the fields a presenter is most likely to tune, each answered
+# with a default by just pressing Enter. A run without a terminal on stdin
+# skips every prompt and pause and takes the defaults; DEMO_ASSUME_TTY=1
+# keeps the prompts alive on piped stdin. When the demo finishes it offers
+# to tidy up: delete the demo namespace and, only if this run created it,
+# the kind cluster (DEMO_CLEANUP overrides the offer).
 #
 # The fixtures are transcriptions of opendatahub-io/ai-gateway-controller at
 # revision b7e45abfdda77f768bc65453190bd4e5830435f5; see
 # test/e2e/proxy_ai_gateway_chains_test.go for the spec that asserts them.
 #
-# Requires: kubectl against a cluster with the gateway-controller manager
-# deployed (make kind-up), python3, openssl, and the fixture images already
-# loaded into the cluster's nodes (see test/README.md). Set PRAXIS_AI_IMAGE,
-# E2E_MOCK_IMAGE, or E2E_CLIENT_IMAGE to swap a component, and
-# DEMO_SKIP_REQUESTS=1 to stop after the config dump.
+# Requires: kind, kubectl, make, python3, openssl, and podman or docker.
+# Creating a new cluster builds and deploys the manager from this checkout
+# and installs MetalLB from upstream, so it needs network access too.
+#
+# Knobs (all optional):
+#   DEMO_CLUSTER_MODE    auto | new | existing | current (default auto:
+#                        ask when interactive; otherwise reuse an existing
+#                        kind cluster, creating one only if none exists)
+#   DEMO_CLUSTER_NAME    kind cluster to create or reuse; default
+#                        gateway-controller-demo when creating, the dev
+#                        cluster (or the first kind cluster found) when
+#                        reusing
+#   DEMO_CLEANUP         auto | always | never (default auto: ask when
+#                        interactive, otherwise print the commands and
+#                        clean up nothing)
+#   DEMO_ASSUME_TTY=1    read prompts and pauses from stdin without a tty
+#   DEMO_NAMESPACE       demo namespace (default praxis-aigw-demo)
+#   PRAXIS_AI_IMAGE      Praxis data-plane image (digest-pinned default)
+#   E2E_MOCK_IMAGE       python image for the mocked upstreams
+#   E2E_CLIENT_IMAGE     curl image for the demo requests
+#   DEMO_WAIT_TIMEOUT    how long to wait for proxies to report Ready
+#   DEMO_SKIP_REQUESTS=1 stop after the config dump
 
 set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Guided-walkthrough scaffolding: narration helpers, prompts with defaults,
+# pauses, cluster selection, and a kubectl wrapper that aims every call at
+# the chosen cluster without touching the caller's current-context.
+# ---------------------------------------------------------------------------
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    C_RESET=$'\033[0m' C_DIM=$'\033[2m' C_BOLD=$'\033[1m'
+    C_CYAN=$'\033[36m' C_GREEN=$'\033[32m'
+else
+    C_RESET='' C_DIM='' C_BOLD='' C_CYAN='' C_GREEN=''
+fi
+
+is_interactive() { [[ "${DEMO_ASSUME_TTY:-0}" == "1" || -t 0 ]]; }
+
+say() { printf '%s\n' "$*"; }
+step() { say "${C_BOLD}${C_CYAN}=== ${*} ===${C_RESET}"; }
+note() { printf '%s%s%s\n' "$C_DIM" "note: ${*}" "$C_RESET" >&2; }
+done_line() { say "${C_GREEN}${*}${C_RESET}"; }
+
+# pause_demo holds the stage until Enter so the presenter can talk through
+# what just landed, or what is about to run. Skipped without a tty.
+pause_demo() {
+    local reply
+    if is_interactive; then
+        printf '%s' "${C_DIM}[Enter to continue]${C_RESET} " >&2
+        read -r reply || true
+        # a tty echoes the caller's Enter; a pipe does not, so end the
+        # prompt line there to keep captured transcripts readable
+        [[ -t 0 ]] || printf '\n' >&2
+    fi
+}
+
+# ask VAR 'prompt' 'default' sets VAR from stdin. Prompts go to stderr so
+# piping stdout to tee keeps the transcript narrative-only. Empty input or
+# EOF takes the default; non-interactive runs take the default silently.
+ask() {
+    local var="$1" prompt="$2" default="$3" reply=""
+    if is_interactive; then
+        printf '%s [%s]: ' "$prompt" "$default" >&2
+        read -r reply || true
+        reply="${reply:-$default}"
+        [[ -t 0 ]] || printf '\n' >&2
+    else
+        reply="$default"
+    fi
+    printf -v "$var" '%s' "$reply"
+}
+
+# ask_yesno 'question' yes|no returns 0 when the answer (or default) is yes.
+ask_yesno() {
+    local question="$1" default="${2:-yes}" reply="" hint="[y/N]"
+    if [[ "$default" == "yes" ]]; then hint="[Y/n]"; fi
+    if is_interactive; then
+        printf '%s %s ' "$question" "$hint" >&2
+        read -r reply || true
+        reply="${reply:-$default}"
+        [[ -t 0 ]] || printf '\n' >&2
+    else
+        reply="$default"
+    fi
+    case "$reply" in
+        [yY] | [yY][eE][sS]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Every kubectl in the walkthrough routes through here. KCONTEXT is the kind
+# context of the chosen cluster, or empty to use the caller's current one.
+KCONTEXT=""
+kubectl() {
+    if [[ -n "$KCONTEXT" ]]; then
+        command kubectl --context "$KCONTEXT" "$@"
+    else
+        command kubectl "$@"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Knobs.
+# ---------------------------------------------------------------------------
 
 NS="${DEMO_NAMESPACE:-praxis-aigw-demo}"
 IMAGE="${PRAXIS_AI_IMAGE:-ghcr.io/praxis-proxy/ai@sha256:4b3083540584114588a792e2d5024d560eb54b9579ac700ee46eebb457be682e}"
 MOCK_IMAGE="${E2E_MOCK_IMAGE:-docker.io/library/python@sha256:6bc28f6cfba85a85d34966da658f646347947ed5b8d39bfc66360dc7c4ea19fd}"
 CLIENT_IMAGE="${E2E_CLIENT_IMAGE:-curlimages/curl@sha256:8addc281f0ea517409209f76832b6ddc2cabc3264feb1ebbec2a2521ffad24e4}"
 WAIT_TIMEOUT="${DEMO_WAIT_TIMEOUT:-240s}"
+CLUSTER_MODE="${DEMO_CLUSTER_MODE:-auto}"
+CLUSTER_NAME="${DEMO_CLUSTER_NAME:-}"
+CLEANUP="${DEMO_CLEANUP:-auto}"
 PROXIES=(pre-auth post-auth external-model guardrails)
 
-workdir="$(mktemp -d)"
-trap 'rm -rf "$workdir"' EXIT
+case "$CLUSTER_MODE" in
+    auto | new | existing | current) ;;
+    *)
+        echo "DEMO_CLUSTER_MODE must be auto, new, existing, or current" >&2
+        exit 2
+        ;;
+esac
+case "$CLEANUP" in
+    auto | always | never) ;;
+    *)
+        echo "DEMO_CLEANUP must be auto, always, or never" >&2
+        exit 2
+        ;;
+esac
 
-echo "Namespace: $NS"
-echo "Runtime image: $IMAGE"
+workdir="$(mktemp -d)"
+cluster_created=0
+demo_complete=0
+# On an early exit the teardown offer at the end never runs, so say so:
+# everything already deployed stays behind for inspection.
+cleanup_on_exit() {
+    local rc=$?
+    rm -rf "$workdir"
+    if ((rc != 0 && demo_complete == 0)); then
+        note "the demo stopped early; whatever it had deployed is left in place"
+        note "for inspection (namespace '${NS}', cluster '${CLUSTER_NAME:-current}')."
+    fi
+}
+trap cleanup_on_exit EXIT
+
+# ---------------------------------------------------------------------------
+# The walkthrough.
+# ---------------------------------------------------------------------------
+
+step "Praxis AI Gateway: filter chains, demoed end to end"
+say "This walkthrough deploys the four AI Gateway filter-chain fixtures as"
+say "real Proxy resources, waits for the controller to render each one's"
+say "configuration, shows that configuration, and serves one request through"
+say "every route against a mocked upstream, proving what each filter chain"
+say "did to the request and to the answer:"
+say "  1. pre-auth        headers and url rewrite in front of the router"
+say "  2. post-auth       identity guard plus Anthropic translation"
+say "  3. external-model  routing overlay plus provider credentials"
+say "  4. guardrails      NeMo guardrails around a projected token"
+pause_demo
+
+# --- the cluster ------------------------------------------------------------
+step "Cluster"
+say "First, a Kubernetes cluster with the gateway-controller manager running."
+
+kind_clusters=()
+mapfile -t kind_clusters < <(kubectl config get-contexts -o name | sed -n 's/^kind-//p')
+have_kind_cluster() {
+    local candidate="$1" name
+    for name in "${kind_clusters[@]}"; do
+        if [[ "$name" == "$candidate" ]]; then return 0; fi
+    done
+    return 1
+}
+preferred_existing=""
+if ((${#kind_clusters[@]})); then
+    preferred_existing="${kind_clusters[0]}"
+    for name in "${kind_clusters[@]}"; do
+        if [[ "$name" == "gateway-controller-dev" ]]; then
+            preferred_existing="$name"
+        fi
+    done
+fi
+
+case "$CLUSTER_MODE" in
+    auto)
+        if is_interactive; then
+            if ((${#kind_clusters[@]})); then
+                say "kind clusters already present on this machine:"
+                for name in "${kind_clusters[@]}"; do say "  $name"; done
+            fi
+            if ask_yesno "Create a brand-new kind cluster for this demo" yes; then
+                CLUSTER_MODE=new
+            elif ((${#kind_clusters[@]})); then
+                CLUSTER_MODE=existing
+            else
+                CLUSTER_MODE=current
+            fi
+        elif ((${#kind_clusters[@]})); then
+            CLUSTER_MODE=existing
+        else
+            CLUSTER_MODE=new
+        fi
+        ;;
+esac
+
+case "$CLUSTER_MODE" in
+    new)
+        ask CLUSTER_NAME "Name for the kind cluster to create" \
+            "${CLUSTER_NAME:-gateway-controller-demo}"
+        if have_kind_cluster "$CLUSTER_NAME"; then
+            note "a kind cluster named '$CLUSTER_NAME' already exists, so this run"
+            note "reuses it — and will not offer to delete it at the end"
+        else
+            cluster_created=1
+        fi
+        say "Creating the cluster and deploying the controller onto it:"
+        say "make kind-up builds the manager from this checkout, creates the"
+        say "kind cluster, installs MetalLB, and waits for the rollout. This"
+        say "takes a few minutes ..."
+        (cd "$repo_root" && make kind-up KIND_CLUSTER_NAME="$CLUSTER_NAME") </dev/null
+        KCONTEXT="kind-$CLUSTER_NAME"
+        ;;
+    existing)
+        if ((!${#kind_clusters[@]})); then
+            echo "no kind clusters in the kubeconfig; run with DEMO_CLUSTER_MODE=new" >&2
+            echo "to create one, or DEMO_CLUSTER_MODE=current to use the current context" >&2
+            exit 2
+        fi
+        ask CLUSTER_NAME "kind cluster to use" "${CLUSTER_NAME:-$preferred_existing}"
+        if ! have_kind_cluster "$CLUSTER_NAME"; then
+            echo "no kind cluster named '$CLUSTER_NAME' in the kubeconfig" >&2
+            exit 2
+        fi
+        say "Reusing the existing kind cluster '$CLUSTER_NAME' (the demo never"
+        say "deletes a cluster it did not create)."
+        KCONTEXT="kind-$CLUSTER_NAME"
+        ;;
+    current)
+        say "Using the current kubectl context, unchanged."
+        ;;
+esac
+
+if ! kubectl get --raw=/readyz >/dev/null 2>&1; then
+    echo "could not reach the Kubernetes API at ${KCONTEXT:-the current context}" >&2
+    exit 1
+fi
+
+# The demo is the controller rendering configuration for the Proxies, so
+# its manager must be up before anything else.
+if ! kubectl -n gateway-controller-system get deployment \
+        gateway-controller-controller-manager >/dev/null 2>&1; then
+    if [[ "$CLUSTER_MODE" == "current" ]]; then
+        echo "the current context has no gateway-controller manager deployed;" >&2
+        echo "deploy it (make deploy) and rerun, or let the demo create a" >&2
+        echo "cluster of its own (DEMO_CLUSTER_MODE=new)" >&2
+        exit 1
+    fi
+    if ! ask_yesno "No gateway-controller manager on '$CLUSTER_NAME' yet; deploy it now (make kind-up)" yes; then
+        echo "deploy the manager first (make kind-up), then rerun the demo" >&2
+        exit 1
+    fi
+    (cd "$repo_root" && make kind-up KIND_CLUSTER_NAME="$CLUSTER_NAME") </dev/null
+fi
+say "Waiting for the controller manager to report Available ..."
+kubectl -n gateway-controller-system wait --for=condition=Available \
+    deployment/gateway-controller-controller-manager --timeout=300s
+done_line "Cluster ready: ${CLUSTER_NAME:-current context} (kubectl context ${KCONTEXT:-unchanged}), manager Available."
+pause_demo
+
+# A cluster this run created starts with bare nodes, so its kubelet pulls
+# the fixture images — pinned digests, IfNotPresent — from their registries
+# as the pods start. The demo deliberately does NOT `kind load` those
+# digests first: kind's image-archive import leaves unnamed alias records
+# that make containerd 2.3.4 fail pod creation once the kubelet pulls the
+# same content by digest ("failed to check if this is a checkpoint
+# image"). For an offline presentation, preload the images by hand first —
+# test/README.md documents the tag-based recipe — and reuse a cluster that
+# already has them.
+if ((cluster_created)); then
+    say "The new cluster's nodes will pull the fixture images from their"
+    say "registries as the pods start."
+fi
+
+# --- the knobs a presenter might change -------------------------------------
+step "Demo settings"
+say "Everything below has a default — press Enter to take it."
+ask NS "Namespace to deploy the demo into" "$NS"
+ask IMAGE "Praxis data-plane image" "$IMAGE"
+ask MOCK_IMAGE "Image for the mocked upstream backends" "$MOCK_IMAGE"
+ask CLIENT_IMAGE "Image for the demo curl client" "$CLIENT_IMAGE"
+ask WAIT_TIMEOUT "How long to wait for proxies to become Ready" "$WAIT_TIMEOUT"
+run_requests=1
+if [[ "${DEMO_SKIP_REQUESTS:-0}" == "1" ]]; then
+    run_requests=0
+elif is_interactive; then
+    if ask_yesno "Serve a request through every route at the end" yes; then
+        run_requests=1
+    else
+        run_requests=0
+    fi
+fi
+say
+say "Effective settings for this run:"
+say "  cluster:        ${CLUSTER_NAME:-current context} (mode $CLUSTER_MODE)"
+say "  namespace:      $NS"
+say "  praxis image:   $IMAGE"
+say "  mock image:     $MOCK_IMAGE"
+say "  curl image:     $CLIENT_IMAGE"
+say "  Ready timeout:  $WAIT_TIMEOUT"
+if ((run_requests)); then
+    say "  live traffic:   yes"
+else
+    say "  live traffic:   skipped (config dump only)"
+fi
 
 if kubectl get namespace "$NS" >/dev/null 2>&1; then
-    echo "Deleting existing namespace $NS ..."
-    kubectl delete namespace "$NS" --wait=true
+    if ask_yesno "Namespace '$NS' already exists; delete and recreate it" yes; then
+        say "Deleting namespace $NS (waiting for it to disappear) ..."
+        kubectl delete namespace "$NS" --wait=true
+    else
+        echo "leaving the existing namespace '$NS' untouched; rerun the demo" >&2
+        echo "with DEMO_NAMESPACE=<something fresh> or delete it by hand first" >&2
+        exit 1
+    fi
 fi
 kubectl create namespace "$NS"
+
+step "Fixture dependencies"
+say "Creating the demo's supporting objects: provider credentials, the routing"
+say "overlay, the caller identity, and the service CA — the quiet kubectl"
+say "burst below, each annotated with the role it plays."
 
 # ---------------------------------------------------------------------------
 # Fixture dependencies: provider credentials, routing overlay, caller
@@ -463,6 +783,14 @@ spec:
             secretName: nemo-service-tls
             defaultMode: 256
 YAML
+
+step "The mocked upstream backends"
+say "Every route needs something to answer it. The echo backend records what"
+say "each request looked like when it reached 'upstream' and answers with a"
+say "canned Chat Completions or Anthropic Messages document embedding that"
+say "request; the TLS NeMo stand-in passes every guardrail check. Both keep a"
+say "JSON journal in their pod logs — the proofs later read that journal back."
+pause_demo
 
 sed -e "s|__MOCK_IMAGE__|$MOCK_IMAGE|g" "$mock_manifest" \
     | kubectl apply -n "$NS" -f -
@@ -938,6 +1266,18 @@ spec:
                     - "mock-echo.__NS__.svc"
 YAML
 
+step "The four filter-chain fixtures, as Proxy resources"
+say "Now the Proxy resources themselves — the same chains the e2e fixtures"
+say "assert, each rendered by the controller into the config the data plane"
+say "loads:"
+say "  pre-auth        headers + url rewrite in front of the router"
+say "  post-auth       identity guard + Anthropic translation"
+say "  external-model  routing overlay + candidate credential injection"
+say "  guardrails      NeMo guardrails around a projected service token"
+say "Applying these; the controller reacts by rendering each proxy's config"
+say "and rolling its Praxis pod."
+pause_demo
+
 sed -e "s/__NS__/$NS/g" -e "s|__IMAGE__|$IMAGE|g" "$manifest" > "$final_manifest"
 
 kubectl apply -n "$NS" -f "$final_manifest"
@@ -976,7 +1316,14 @@ configmap_for() {
     return 1
 }
 
+say
+say "Every proxy reported Ready: its Praxis pod loaded the generated config"
+say "and finished filter initialization. Here is that config for each proxy,"
+say "straight from the ConfigMap the controller published — pause at each one"
+say "to point at the filters, routes, and upstreams the chain became."
+
 for proxy in "${PROXIES[@]}"; do
+    pause_demo
     echo
     echo "=================== generated config for $proxy ==================="
     configmap="$(configmap_for "$proxy")"
@@ -989,7 +1336,15 @@ done
 # mocked backend, and the caller-visible answer proves what each chain did.
 # ---------------------------------------------------------------------------
 
-if [[ "${DEMO_SKIP_REQUESTS:-0}" != "1" ]]; then
+if ((run_requests)); then
+    step "Live traffic: one request through every route"
+    say "A throwaway curl pod sends one request per route through the proxy"
+    say "Service into its mocked upstream. The proof after each call asserts"
+    say "what the chain did: the translated round trips, the resolver's model"
+    say "rewrite, the injected and stripped credentials, and the guarded"
+    say "callout's bearer token."
+    pause_demo
+
     # proxy_request LABEL curl-args... posts one request to a proxy from an
     # ephemeral curl pod and saves the answer to "<label>.json" in workdir.
     # The pod is created detached, waited on, and read back through pods/log
@@ -1019,6 +1374,7 @@ if [[ "${DEMO_SKIP_REQUESTS:-0}" != "1" ]]; then
 
     echo
     echo "===== Fixture 1: pre-auth — request flows ====="
+    pause_demo
     proxy_request preauth \
         -X POST -H 'Content-Type: application/json' \
         "http://pre-auth.${NS}.svc.cluster.local:18080/v1/chat/completions" \
@@ -1043,6 +1399,7 @@ PY
     echo
     echo "===== Fixture 2: post-auth — request flows ====="
     echo "-- an Anthropic Messages request, translated to chat and back --"
+    pause_demo
     proxy_request postauth-messages \
         -X POST -H 'Content-Type: application/json' \
         -H 'x-api-key: sk-ant-caller-key' -H 'x-maas-username: demo-user' \
@@ -1089,6 +1446,7 @@ PY
     echo
     echo "===== Fixture 3: external-model — request flows ====="
     echo "-- openai candidate: selected provider credential injected --"
+    pause_demo
     proxy_request external-openai \
         -X POST -H 'Content-Type: application/json' \
         -H 'X-Gateway-Model-Name: openai-example-model' \
@@ -1145,6 +1503,7 @@ PY
 
     echo
     echo "===== Fixture 4: guardrails — request flows ====="
+    pause_demo
     proxy_request guardrails \
         -X POST -H 'Content-Type: application/json' \
         "http://guardrails.${NS}.svc.cluster.local:18080/v1/chat/completions" \
@@ -1173,5 +1532,67 @@ PY
 fi
 
 echo
-echo "Done. Every route in $NS served a request end to end through its mock."
-echo "Clean up with: kubectl delete namespace $NS"
+step "Demo finished"
+demo_complete=1
+if ((run_requests)); then
+    say "Every route in $NS served a request end to end through its mocked"
+    say "upstream, and each answer carried the proof of what its filter chain"
+    say "did to the request along the way."
+else
+    say "Every proxy in $NS is Ready with the generated configuration shown"
+    say "above; this run skipped the live-traffic pass."
+fi
+
+# Tidy-up: offer to remove the namespace, and the cluster too — but only
+# one this run created, never a pre-existing kind cluster. DEMO_CLEANUP
+# decides without asking when set: `always` cleans up unconditionally,
+# `never` (and any non-interactive `auto` run) only prints the commands.
+delete_namespace=0
+delete_cluster=0
+case "$CLEANUP" in
+    always)
+        delete_namespace=1
+        delete_cluster=$cluster_created
+        ;;
+    never) ;;
+    auto)
+        if is_interactive; then
+            if ask_yesno "Tidy up: delete the demo namespace '$NS'" yes; then
+                delete_namespace=1
+            fi
+            if ((cluster_created)); then
+                if ask_yesno "Delete the kind cluster '$CLUSTER_NAME' too (this run created it)" yes; then
+                    delete_cluster=1
+                fi
+            fi
+        fi
+        ;;
+esac
+
+namespace_hint="kubectl"
+if [[ -n "$KCONTEXT" ]]; then
+    namespace_hint="kubectl --context $KCONTEXT"
+fi
+
+if ((delete_namespace)); then
+    say "Deleting namespace $NS ..."
+    kubectl delete namespace "$NS" --wait=true
+else
+    say "Namespace $NS was kept; to remove it by hand:"
+    say "  $namespace_hint delete namespace $NS"
+fi
+if [[ "$CLUSTER_MODE" != "current" ]]; then
+    if ((delete_cluster)); then
+        say "Deleting kind cluster $CLUSTER_NAME (make kind-down) ..."
+        (cd "$repo_root" && make kind-down KIND_CLUSTER_NAME="$CLUSTER_NAME") </dev/null
+    elif ((cluster_created)); then
+        say "Kind cluster $CLUSTER_NAME was kept (this run created it); to remove"
+        say "it by hand:"
+        say "  make kind-down KIND_CLUSTER_NAME=$CLUSTER_NAME"
+    else
+        say "Kind cluster $CLUSTER_NAME predates this demo, so it was left"
+        say "untouched."
+    fi
+fi
+say
+done_line "End of demo — thanks for watching."
