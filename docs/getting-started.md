@@ -51,7 +51,7 @@ Point kubectl at the cluster and check the manager:
 kubectl config use-context kind-gateway-controller-dev
 ```
 
-```
+```text
 Switched to context "kind-gateway-controller-dev".
 ```
 
@@ -59,7 +59,7 @@ Switched to context "kind-gateway-controller-dev".
 kubectl -n gateway-controller-system get deployment
 ```
 
-```
+```text
 NAME                                    READY   UP-TO-DATE   AVAILABLE   AGE
 gateway-controller-controller-manager   1/1     1            1           33s
 ```
@@ -68,7 +68,7 @@ gateway-controller-controller-manager   1/1     1            1           33s
 kubectl get crd | grep praxis.io
 ```
 
-```
+```text
 policies.praxis.io             Namespaced   v1alpha1   ...   46s
 proxies.praxis.io              Namespaced   v1alpha1   ...   46s
 ```
@@ -88,7 +88,7 @@ filter keeps the first example minimal:
 kubectl create namespace praxis-demo
 ```
 
-```
+```text
 namespace/praxis-demo created
 ```
 
@@ -118,7 +118,7 @@ spec:
 EOF
 ```
 
-```
+```text
 proxy.praxis.io/demo created
 ```
 
@@ -136,7 +136,7 @@ rollout — each stage reporting into status, in this order:
 kubectl -n praxis-demo get proxy demo -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'
 ```
 
-```
+```text
 Accepted      True  Valid           Proxy specification is valid
 ResolvedRefs  True  ResolvedRefs    All references resolved
 Programmed    True  ConfigPublished Configuration rendered to ConfigMap
@@ -150,7 +150,7 @@ transition times, and the generated children:
 kubectl -n praxis-demo get deploy,svc,configmap
 ```
 
-```
+```text
 NAME                   READY   UP-TO-DATE   AVAILABLE   AGE
 deployment.apps/demo   1/1     1            1           15s
 
@@ -172,7 +172,7 @@ kubectl -n praxis-demo port-forward service/demo 18080:8080 &
 curl http://localhost:18080/
 ```
 
-```
+```text
 hello from praxis v1
 ```
 
@@ -186,18 +186,19 @@ patches replace lists, so the patch carries the full chain.)
 kubectl -n praxis-demo patch proxy demo --type=merge -p '{"spec":{"filterChains":[{"name":"main","filters":[{"name":"hello","inlineFilter":{"type":"static_response","config":{"status":200,"body":"hello from praxis v2"}}}]}]}}'
 ```
 
-```
+```text
 proxy.praxis.io/demo patched
 ```
 
-The response does not change right away — the mounted ConfigMap lags behind
-the patch:
+The response does not change right away — the mounted ConfigMap lags
+behind the patch, because the kubelet projects mounted ConfigMaps
+asynchronously:
 
 ```console
 curl http://localhost:18080/
 ```
 
-```
+```text
 hello from praxis v1
 ```
 
@@ -208,7 +209,7 @@ new body:
 curl http://localhost:18080/
 ```
 
-```
+```text
 hello from praxis v2
 ```
 
@@ -216,7 +217,7 @@ hello from praxis v2
 kubectl -n praxis-demo get pods -o custom-columns='NAME:.metadata.name,RESTARTS:.status.containerStatuses[0].restartCount'
 ```
 
-```
+```text
 NAME                    RESTARTS
 demo-55ccc67cb4-b5t5j   0
 ```
@@ -235,7 +236,7 @@ pods. While it rolls, `Ready` is `False` with reason `RollingOut`:
 kubectl -n praxis-demo patch proxy demo --type=merge -p '{"spec":{"listeners":[{"name":"http","port":8081,"filterChains":["main"]}]}}'
 ```
 
-```
+```text
 proxy.praxis.io/demo patched
 ```
 
@@ -243,7 +244,7 @@ proxy.praxis.io/demo patched
 kubectl -n praxis-demo get proxy demo -o jsonpath='{.status.conditions[?(@.type=="Ready")].reason}{"\t"}{.status.conditions[?(@.type=="Ready")].message}{"\n"}'
 ```
 
-```
+```text
 RollingOut      1/1 updated, 1/1 ready      # while replacement pods start
 ```
 
@@ -251,7 +252,7 @@ RollingOut      1/1 updated, 1/1 ready      # while replacement pods start
 kubectl -n praxis-demo wait --for=condition=Ready proxy/demo --timeout=180s
 ```
 
-```
+```text
 proxy.praxis.io/demo condition met
 ```
 
@@ -259,7 +260,7 @@ proxy.praxis.io/demo condition met
 kubectl -n praxis-demo get pods -o custom-columns='NAME:.metadata.name,STARTED:.status.startTime'
 ```
 
-```
+```text
 NAME                    STARTED
 demo-55ccc67cb4-b5t5j   2026-12-03T03:43:08Z   # old pod, terminating
 demo-7f555fd6f7-bwbqw   2026-12-03T03:44:27Z   # replacement pod
@@ -277,7 +278,7 @@ kubectl -n praxis-demo get deployment demo \
   -o jsonpath='{.spec.template.spec.containers[0].ports[*].containerPort}{"\n"}'
 ```
 
-```
+```text
 8081
 ```
 
@@ -286,7 +287,7 @@ kubectl -n praxis-demo port-forward service/demo 18081:8081 &
 curl http://localhost:18081/
 ```
 
-```
+```text
 hello from praxis v2
 ```
 
@@ -297,7 +298,7 @@ restarted. Scaling works the same way without any restart:
 kubectl -n praxis-demo patch proxy demo --type=merge -p '{"spec":{"replicas":2}}'
 ```
 
-```
+```text
 proxy.praxis.io/demo patched
 ```
 
@@ -305,7 +306,7 @@ proxy.praxis.io/demo patched
 kubectl -n praxis-demo get pods -o custom-columns='NAME:.metadata.name,STARTED:.status.startTime'
 ```
 
-```
+```text
 NAME                    STARTED
 demo-7f555fd6f7-bwbqw   2026-12-03T03:44:27Z
 demo-7f555fd6f7-62f9j   2026-12-03T03:44:43Z   # added pod; existing pod untouched
@@ -315,7 +316,7 @@ demo-7f555fd6f7-62f9j   2026-12-03T03:44:43Z   # added pod; existing pod untouch
 kubectl -n praxis-demo get proxy demo -o jsonpath='{.status.servingReplicas}{"\n"}'
 ```
 
-```
+```text
 2
 ```
 
@@ -360,7 +361,7 @@ spec:
 EOF
 ```
 
-```
+```text
 proxy.praxis.io/secret-demo created
 ```
 
@@ -368,7 +369,7 @@ proxy.praxis.io/secret-demo created
 kubectl -n praxis-demo get proxy secret-demo -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'
 ```
 
-```
+```text
 Accepted      True   Valid           Proxy specification is valid
 ResolvedRefs  False  UnresolvedRefs  secretEnv "DEMO_TOKEN": secret "demo-credentials" not found
 ```
@@ -383,7 +384,7 @@ it with the poll:
 kubectl -n praxis-demo create secret generic demo-credentials --from-literal=token=sekrit
 ```
 
-```
+```text
 secret/demo-credentials created
 ```
 
@@ -391,7 +392,7 @@ secret/demo-credentials created
 kubectl -n praxis-demo wait --for=condition=Ready proxy/secret-demo --timeout=180s
 ```
 
-```
+```text
 proxy.praxis.io/secret-demo condition met
 ```
 
@@ -399,7 +400,7 @@ proxy.praxis.io/secret-demo condition met
 kubectl -n praxis-demo get proxy secret-demo -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\n"}{end}'
 ```
 
-```
+```text
 Accepted      True  Valid
 ResolvedRefs  True  ResolvedRefs
 Programmed    True  ConfigPublished
@@ -429,7 +430,7 @@ kubectl create namespace praxis-system
 kubectl apply -f config/samples/proxy/policy.yaml
 ```
 
-```
+```text
 policy.praxis.io/llm-guardrails created
 ```
 
@@ -437,7 +438,7 @@ policy.praxis.io/llm-guardrails created
 kubectl apply -f config/samples/proxy/proxy.yaml
 ```
 
-```
+```text
 proxy.praxis.io/ai-gateway created
 ```
 
@@ -445,7 +446,7 @@ proxy.praxis.io/ai-gateway created
 kubectl -n praxis-system get proxy ai-gateway -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'
 ```
 
-```
+```text
 Accepted      True   Valid           Proxy specification is valid
 ResolvedRefs  False  UnresolvedRefs  listener "https": TLS certificate secret "gateway-tls" not found; secretEnv "OPENAI_API_KEY": secret "llm-credentials" not found; secretEnv "ANTHROPIC_API_KEY": secret "llm-credentials" not found
 ```
@@ -494,7 +495,7 @@ spec:
 EOF
 ```
 
-```
+```text
 policy.praxis.io/demo-guard created
 proxy.praxis.io/policy-demo created
 ```
@@ -503,7 +504,7 @@ proxy.praxis.io/policy-demo created
 kubectl -n praxis-system wait --for=condition=Ready proxy/policy-demo --timeout=180s
 ```
 
-```
+```text
 proxy.praxis.io/policy-demo condition met
 ```
 
@@ -511,7 +512,7 @@ proxy.praxis.io/policy-demo condition met
 kubectl -n praxis-system get proxy policy-demo -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\n"}{end}'
 ```
 
-```
+```text
 Accepted      True   Valid
 ResolvedRefs  True   ResolvedRefs
 Programmed    True   ConfigPublished
@@ -526,7 +527,7 @@ mounts policy documents, the children are layout-keyed (see the
 kubectl -n praxis-system get configmaps
 ```
 
-```
+```text
 NAME                                DATA   AGE
 policy-demo-config-148d87a9518f     1      6s
 policy-demo-policies-148d87a9518f   1      6s
@@ -536,7 +537,7 @@ policy-demo-policies-148d87a9518f   1      6s
 kubectl -n praxis-system get cm policy-demo-policies-148d87a9518f -o jsonpath='{.data}'
 ```
 
-```
+```text
 {"praxis-system_demo-guard.yaml":"engine_settings:\n  dispatch: policy\n"}
 ```
 
@@ -544,7 +545,7 @@ kubectl -n praxis-system get cm policy-demo-policies-148d87a9518f -o jsonpath='{
 kubectl -n praxis-system exec deployment/policy-demo -- ls /etc/praxis/policies/
 ```
 
-```
+```text
 praxis-system_demo-guard.yaml
 ```
 
@@ -554,7 +555,7 @@ and the rendered filter reads exactly that file:
 kubectl -n praxis-system get cm policy-demo-config-148d87a9518f -o jsonpath='{.data.config\.yaml}' | grep config_path
 ```
 
-```
+```text
   - config_path: /etc/praxis/policies/praxis-system_demo-guard.yaml
 ```
 
@@ -563,7 +564,7 @@ kubectl -n praxis-system port-forward service/policy-demo 18082:8080 &
 curl http://localhost:18082/
 ```
 
-```
+```text
 guarded
 ```
 
@@ -581,7 +582,7 @@ The policy side of the bookkeeping shows the difference between `usedBy`
 kubectl -n praxis-system get policy llm-guardrails -o jsonpath='{.status}' | jq
 ```
 
-```
+```text
 {
   "conditions": [
     { "type": "Accepted", "status": "True", "reason": "Valid", ... }
@@ -595,7 +596,7 @@ kubectl -n praxis-system get policy llm-guardrails -o jsonpath='{.status}' | jq
 kubectl -n praxis-system get policy demo-guard -o jsonpath='{.status}' | jq
 ```
 
-```
+```text
 {
   "conditions": [
     { "type": "Accepted",   "status": "True", "reason": "Valid",    ... },
@@ -622,7 +623,7 @@ anything is published:
 kubectl -n praxis-demo patch proxy demo --type=merge -p '{"spec":{"listeners":[{"name":"http","port":8081,"bindAddress":"fd00::1","filterChains":["main"]}]}}'
 ```
 
-```
+```text
 proxy.praxis.io/demo patched
 ```
 
@@ -630,7 +631,7 @@ proxy.praxis.io/demo patched
 kubectl -n praxis-demo get proxy demo -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'
 ```
 
-```
+```text
 Accepted      True  Valid           Proxy specification is valid
 ResolvedRefs  True  ResolvedRefs    All references resolved
 Programmed    False ServiceFamilyConflict the Service praxis-demo/demo retains IPv4, but the proxy requests IPv6 (listener "http" binds fd00::1, ...); Service IP families are immutable, so revert the bindAddress or delete the Service to reallocate
@@ -651,8 +652,8 @@ traffic while it is recreated, so it is the heavier path either way. Note
 ## 10. Clean up
 
 ```console
-kubectl delete namespace praxis-demo praxis-system   # children go with their proxies
-make kind-down                                        # delete the cluster
+kubectl delete namespace praxis-demo praxis-system    # children go with their proxies
+make kind-down                                         # delete the cluster
 ```
 
 ## Where to go next

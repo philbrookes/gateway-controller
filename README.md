@@ -74,7 +74,7 @@ Then, in another terminal:
 curl -s http://127.0.0.1:18080/metrics | grep '^gateway_controller'
 ```
 
-```
+```text
 gateway_controller_reconcile_outcomes_total{controller="proxy",outcome="succeeded"} 80
 gateway_controller_reconcile_outcomes_total{controller="proxy",outcome="unresolved_refs"} 12
 gateway_controller_unresolved_reference_proxies 0
