@@ -220,3 +220,29 @@ from the ConfigMap the controller published, and exercises every route
 against its mocked upstream with the same request proofs
 (`DEMO_SKIP_REQUESTS=1` stops after the configuration). It exists to demo
 a scenario, not to replace the spec.
+
+The demo is a guided walkthrough: it offers to create a kind cluster of its
+own (or reuse an existing one, or ride the current kubectl context), pauses
+between stages to explain what is happening, prompts for the fields a
+presenter might tune — cluster and namespace names, component images, the
+readiness wait, whether to run the traffic pass — each with a default
+accepted by just pressing Enter, and offers at the end to tidy up, deleting
+the cluster only when this run created it. `DEMO_CLEANUP=always|never`
+decides the tidy-up without asking, `DEMO_ASSUME_TTY=1` keeps the prompts
+alive on piped stdin, and without a terminal every prompt and pause takes
+its default silently.
+
+A cluster the demo creates pulls the pinned fixture images from their
+registries as the pods start, and the demo deliberately does **not**
+`kind load` them first. Loading an archive saved from a digest reference
+through `kind load image-archive` leaves unnamed alias image records (repo
+`import-<date>`, no tag) that poison pod creation on the containerd 2.3.4
+kind v0.33 nodes: every fixture pod sticks in `CreateContainerError` with
+"failed to check if this is a checkpoint image" because the checkpoint
+check resolves the image through the alias, which the CRI image service
+cannot serve — and removing the aliases does not recover the node. This
+was observed live: the pre-loaded fixtures failed exactly this way, while
+a second new cluster left untouched served the whole demo from registry
+pulls. Tag-based loads (and the explicit digest-name aliasing in
+`test/README.md`'s recipes) behave; use them up-front and demo against an
+existing cluster when offline.

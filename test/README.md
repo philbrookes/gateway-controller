@@ -262,6 +262,20 @@ controller generated, and exercise every route against its mocked upstream
 with the same request proofs (`DEMO_SKIP_REQUESTS=1` stops after the
 configuration) — for demoing the configuration without the test suite.
 
+The demo is guided: it offers to create a kind cluster of its own (or reuse
+an existing one), pauses between stages to explain what is happening,
+prompts for the fields a presenter might tune — namespace, images, waits —
+each with a default accepted by just pressing Enter, and finishes by
+offering to tidy up, deleting the cluster too, but only if this run created
+it. Without a terminal the run takes every default silently; set
+`DEMO_ASSUME_TTY=1` to keep the prompts alive on piped stdin,
+`DEMO_CLUSTER_MODE=new|existing|current` to pick the cluster treatment up
+front, and `DEMO_CLEANUP=always|never` to decide the tidy-up without
+asking. A cluster the demo creates pulls the pinned fixture images from
+their registries as its pods start, so it needs network access; to demo
+offline, pre-load the images with the snippets above and reuse a cluster
+that already has them.
+
 ## Test Execution
 
 ```bash
