@@ -6,10 +6,11 @@ through as it converges. Every command and every status transition shown
 here was executed against this repository's controller on a kind cluster;
 outputs are real, trimmed only for brevity.
 
-Every command sits in its own fenced block, so the copy button on GitHub
-copies the command alone — ready to paste. The output you should see from
-it follows the command in a separate block of its own; editorial comments
-inside output blocks are marked with `#`.
+Commands are separated from their output, so GitHub's copy button copies
+the command alone — ready to paste. Where a short sequence has to run
+together, it stays in one block; the output to expect follows it in a
+block of its own, with editorial comments inside output blocks marked
+with `#`.
 
 For what each status field means — and what it deliberately does not claim —
 see the [status reference](status-reference.md). For field-by-field
@@ -169,6 +170,11 @@ listener, named after it.
 
 ```console
 kubectl -n praxis-demo port-forward service/demo 18080:8080 &
+```
+
+Once the port-forward is up:
+
+```console
 curl http://localhost:18080/
 ```
 
@@ -284,6 +290,11 @@ kubectl -n praxis-demo get deployment demo \
 
 ```console
 kubectl -n praxis-demo port-forward service/demo 18081:8081 &
+```
+
+Once the port-forward is up:
+
+```console
 curl http://localhost:18081/
 ```
 
@@ -561,6 +572,11 @@ kubectl -n praxis-system get cm policy-demo-config-148d87a9518f -o jsonpath='{.d
 
 ```console
 kubectl -n praxis-system port-forward service/policy-demo 18082:8080 &
+```
+
+Once the port-forward is up:
+
+```console
 curl http://localhost:18082/
 ```
 
