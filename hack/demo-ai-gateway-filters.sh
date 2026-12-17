@@ -278,7 +278,12 @@ case "$CLUSTER_MODE" in
         KCONTEXT="kind-$CLUSTER_NAME"
         ;;
     current)
-        say "Using the current kubectl context, unchanged."
+        # Pin the context for the rest of the walkthrough: a later context
+        # switch by the caller must not redirect later steps or the printed
+        # cleanup command to another cluster.
+        KCONTEXT="$(kubectl config current-context 2>/dev/null || true)"
+        say "Using the current kubectl context '${KCONTEXT:-<none>}', pinned"
+        say "for the rest of the walkthrough."
         ;;
 esac
 
@@ -1359,6 +1364,13 @@ if ((run_requests)); then
     say "callout's bearer token."
     pause_demo
 
+    # Proxy readiness above proves the Praxis runtimes; the mocked backends
+    # may still be pulling their images, so give both a bounded wait before
+    # aiming traffic at them. The config-only path stays independent of it.
+    kubectl -n "$NS" wait --for=condition=Available \
+        deployment/mock-echo deployment/nemo-mock \
+        --timeout="$WAIT_TIMEOUT" >/dev/null
+
     # proxy_request LABEL curl-args... posts one request to a proxy from an
     # ephemeral curl pod and saves the answer to "<label>.json" in workdir.
     # The pod is created detached, waited on, and read back through pods/log
@@ -1391,7 +1403,7 @@ if ((run_requests)); then
     pause_demo
     proxy_request preauth \
         -X POST -H 'Content-Type: application/json' \
-        "http://pre-auth.${NS}.svc.cluster.local:18080/v1/chat/completions" \
+        "http://pre-auth:18080/v1/chat/completions" \
         -d '{"model":"publishers/rhoai/models/openai-example-model","messages":[{"role":"user","content":"hi"}]}'
     python3 - "$workdir/preauth.json" <<'PY'
 import json, sys
@@ -1418,7 +1430,7 @@ PY
         -X POST -H 'Content-Type: application/json' \
         -H 'x-api-key: sk-ant-caller-key' -H 'x-maas-username: demo-user' \
         -H 'anthropic-version: 2023-06-01' \
-        "http://post-auth.${NS}.svc.cluster.local:18080/v1/messages" \
+        "http://post-auth:18080/v1/messages" \
         -d '{"model":"openai-example-model","max_tokens":32,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}'
     python3 - "$workdir/postauth-messages.json" <<'PY'
 import json, sys
@@ -1441,7 +1453,7 @@ PY
         -X POST -H 'Content-Type: application/json' \
         -H 'Authorization: Bearer caller-key' -H 'x-api-key: caller-key' \
         -H 'x-maas-username: demo-user' \
-        "http://post-auth.${NS}.svc.cluster.local:18080/v1/anything" \
+        "http://post-auth:18080/v1/anything" \
         -d '{"plain": true}'
     python3 - "$workdir/postauth-passthrough.json" <<'PY'
 import json, sys
@@ -1465,7 +1477,7 @@ PY
         -X POST -H 'Content-Type: application/json' \
         -H 'X-Gateway-Model-Name: openai-example-model' \
         -H 'Authorization: Bearer caller-key' -H 'x-api-key: caller-key' \
-        "http://external-model.${NS}.svc.cluster.local:18080/v1/chat/completions" \
+        "http://external-model:18080/v1/chat/completions" \
         -d '{"model":"openai-example-model","messages":[{"role":"user","content":"hi"}],"max_tokens":32}'
     python3 - "$workdir/external-openai.json" <<'PY'
 import json, sys
@@ -1489,7 +1501,7 @@ PY
         -X POST -H 'Content-Type: application/json' \
         -H 'X-Gateway-Model-Name: anthropic-example-model' \
         -H 'Authorization: Bearer caller-key' -H 'x-api-key: caller-key' \
-        "http://external-model.${NS}.svc.cluster.local:18080/v1/chat/completions" \
+        "http://external-model:18080/v1/chat/completions" \
         -d '{"model":"anthropic-example-model","messages":[{"role":"user","content":"hi"}],"max_tokens":32}'
     python3 - "$workdir/external-anthropic.json" <<'PY'
 import json, sys
@@ -1511,16 +1523,38 @@ print("   Chat Completions response")
 PY
     python3 -m json.tool "$workdir/external-anthropic.json"
     echo "-- what the mock saw for that request --"
-    kubectl -n "$NS" logs deployment/mock-echo --tail=10 |
-        grep '/v1/messages' | tail -1 |
-        python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin), indent=2))'
+    kubectl -n "$NS" logs deployment/mock-echo --tail=20 >"$workdir/mock-echo-journal.log"
+    python3 - "$workdir/mock-echo-journal.log" <<'PY'
+import json, sys
+
+entry = None
+for line in open(sys.argv[1]):
+    if not line.strip():
+        continue
+    try:
+        rec = json.loads(line)
+    except ValueError:
+        continue
+    if rec.get("path", "").startswith("/v1/messages"):
+        entry = rec
+assert entry is not None, "the mock journal has no /v1/messages record"
+headers = {k.lower(): v for k, v in entry["headers"].items()}
+assert headers.get("x-api-key") == "sk-ant-fixture-key", \
+    "the anthropic candidate must present its provider api key: %r" % headers
+assert "authorization" not in headers, \
+    "the caller bearer credential must not reach the upstream: %r" % headers
+assert entry["body"]["model"] == "anthropic-example-model", entry["body"]
+print("OK: the anthropic candidate presented its provider api key, and the")
+print("   caller credential never reached the upstream")
+print(json.dumps(entry, indent=2))
+PY
 
     echo
     echo "===== Fixture 4: guardrails — request flows ====="
     pause_demo
     proxy_request guardrails \
         -X POST -H 'Content-Type: application/json' \
-        "http://guardrails.${NS}.svc.cluster.local:18080/v1/chat/completions" \
+        "http://guardrails:18080/v1/chat/completions" \
         -d '{"model":"openai-example-model","messages":[{"role":"user","content":"hi"}]}'
     python3 - "$workdir/guardrails.json" <<'PY'
 import json, sys
@@ -1534,15 +1568,62 @@ print("OK: the response round-tripped through both NeMo guardrail phases")
 PY
     python3 -m json.tool "$workdir/guardrails.json"
     echo "-- the guardrail callouts the mock NeMo service received --"
-    if ! kubectl -n "$NS" logs deployment/nemo-mock |
-        grep -q '"authorization": "Bearer ey'; then
-        echo "the guardrail callout did not present a bearer token" >&2
-        exit 1
-    fi
-    kubectl -n "$NS" logs deployment/nemo-mock --tail=2 |
-        python3 -c 'import json,sys; [print(json.dumps(json.loads(l), indent=2)) for l in sys.stdin if l.strip()]'
-    echo "OK: both phases called out over TLS with the projected service-account"
-    echo "    token as the bearer credential"
+    kubectl -n "$NS" logs deployment/nemo-mock >"$workdir/nemo-journal.log"
+    python3 - "$workdir/nemo-journal.log" <<'PY'
+import hashlib, json, sys
+
+records = []
+for line in open(sys.argv[1]):
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        records.append(json.loads(line))
+    except ValueError:
+        continue
+
+# The guardrail callouts carry an explicit rail_types marker: match one
+# journal record per phase by that marker instead of counting callouts,
+# so a duplicated input retry cannot stand in for a missing output
+# phase.
+input_phase = None
+output_phase = None
+for rec in records:
+    if not rec.get("path", "").startswith("/v1/checks"):
+        continue
+    body = rec.get("body") or {}
+    rails = (body.get("guardrails") or {}).get("rail_types") or []
+    if "input" in rails and input_phase is None:
+        input_phase = rec
+    if "output" in rails and output_phase is None:
+        output_phase = rec
+
+assert input_phase is not None, "the input guardrail phase never called out"
+assert output_phase is not None, "the output guardrail phase never called out"
+
+# The input check carries the caller's message and the output check the
+# answer, so a mislabelled callout cannot stand in for the real phase.
+for phase, rec, role in (("input", input_phase, "user"),
+                         ("output", output_phase, "assistant")):
+    messages = (rec.get("body") or {}).get("messages") or []
+    assert any(m.get("role") == role for m in messages), \
+        "the %s guardrail phase carried no %s message: %r" % (phase, role, messages)
+
+# Show both phases with the live token reduced to a one-way fingerprint:
+# the projected credential must not survive in demo transcripts.
+for phase, rec in (("input", input_phase), ("output", output_phase)):
+    headers = dict(rec["headers"])
+    auth = headers.get("authorization", "")
+    assert auth.startswith("Bearer "), \
+        "the %s guardrail callout presented no bearer credential" % phase
+    assert len(auth.split(" ", 1)[1].split(".")) == 3, \
+        "the %s callout bearer is not the projected service-account JWT" % phase
+    headers["authorization"] = "Bearer sha256:" + hashlib.sha256(
+        auth.encode()).hexdigest()[:16]
+    print(json.dumps({**rec, "headers": headers}, indent=2))
+print("OK: both phases called out over TLS presenting the projected")
+print("   service-account token (fingerprinted above) as the bearer credential")
+PY
 fi
 
 echo

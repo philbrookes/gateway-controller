@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -839,6 +840,11 @@ func dumpProxyDiagnostics(ctx context.Context, namespace string) {
 	if err != nil {
 		GinkgoWriter.Printf("Proxy diagnostics: list events: %v\n", err)
 	} else {
+		// API list order is not recency order; sort by occurrence time so
+		// the cap keeps the newest events, not merely the last-listed ones.
+		slices.SortFunc(events.Items, func(a, b corev1.Event) int {
+			return a.LastTimestamp.Compare(b.LastTimestamp.Time)
+		})
 		start := max(len(events.Items)-maxEventDump, 0)
 		for _, event := range events.Items[start:] {
 			GinkgoWriter.Printf("Event %s: %s/%s on %s %s/%s: %s\n",
