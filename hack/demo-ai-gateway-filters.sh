@@ -545,6 +545,7 @@ Run inside a test fixture container:
 import datetime
 import json
 import os
+import socket
 import ssl
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -664,11 +665,24 @@ class NemoHandler(MockHandler):
     mode = "nemo"
 
 
+class DualStackHTTPServer(ThreadingHTTPServer):
+    """Bind once, serve both families: an IPv6 socket with V6ONLY off
+    answers on IPv6 pod addresses and IPv4-mapped clients alike, which
+    the IPv6-primary e2e cluster requires (its kubelet probes target the
+    pod's IPv6 address, never served by an IPv4 wildcard bind)."""
+
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "echo"
     port = int(os.environ.get("PORT", "8080"))
     handler = NemoHandler if mode == "nemo" else MockHandler
-    server = ThreadingHTTPServer(("0.0.0.0", port), handler)
+    server = DualStackHTTPServer(("::", port), handler)
     if mode == "nemo":
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain("/opt/mock/certs/tls.crt", "/opt/mock/certs/tls.key")
