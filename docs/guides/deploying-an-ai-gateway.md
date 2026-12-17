@@ -51,7 +51,10 @@ a digest-pinned runtime image into every gateway it provisions. An
 installation overrides it with the `RELATED_IMAGE_PRAXIS` environment
 variable or the manager's `--praxis-image` flag. That image is linux/amd64,
 so on an ARM host the runtime pods need emulation, or an override pointing at
-a native image.
+a native image. A replacement image must tolerate running as the pinned
+uid 100 / group 101 and a read-only root filesystem — both are enforced on
+every generated pod with no opt-out (see the
+[operations guide](../operations.md#generated-workload-pods)).
 
 ## 1. Declare a Tenant
 

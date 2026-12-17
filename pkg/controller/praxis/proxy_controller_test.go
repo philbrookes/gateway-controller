@@ -1287,6 +1287,65 @@ func TestBuildPodTemplate_ReadinessProbeFamily(t *testing.T) {
 	})
 }
 
+// TestBuildPodTemplate_HardenedSecurityContext verifies every generated
+// pod runs non-root against a read-only root filesystem. Both settings
+// are part of the supported runtime contract and carry no ProxySpec
+// opt-out: the kubelet refuses to start an image that resolves to UID 0
+// (CreateContainerConfigError), and cannot verify a named image user at
+// all, so the supported runtime's numeric identity (uid 100, group 101)
+// is pinned for the check. The supported runtime image needs no
+// writable path — configuration, TLS material, policy documents,
+// projected files and service-account tokens all arrive on read-only
+// mounts, verified against the pinned release for startup, live
+// traffic, configuration reload and certificate rotation.
+func TestBuildPodTemplate_HardenedSecurityContext(t *testing.T) {
+	t.Parallel()
+
+	t.Run("enforces non-root execution and a read-only root filesystem", func(t *testing.T) {
+		t.Parallel()
+		proxy := guardTestProxy()
+		template := buildPodTemplate(proxy, "rev", configMapName(proxy, "test"), nil, "", "", nil)
+
+		podSecurity := template.Spec.SecurityContext
+		if podSecurity == nil || podSecurity.RunAsNonRoot == nil || !*podSecurity.RunAsNonRoot {
+			t.Errorf("pod securityContext must set runAsNonRoot: true, got: %+v", podSecurity)
+		}
+		if podSecurity.RunAsUser == nil || *podSecurity.RunAsUser != supportedRuntimeUser {
+			t.Errorf("pod securityContext must pin the supported runtime uid %d, got: %+v", supportedRuntimeUser, podSecurity.RunAsUser)
+		}
+		if podSecurity.RunAsGroup == nil || *podSecurity.RunAsGroup != supportedRuntimeGroup {
+			t.Errorf("pod securityContext must pin the supported runtime group %d, got: %+v", supportedRuntimeGroup, podSecurity.RunAsGroup)
+		}
+
+		containerSecurity := template.Spec.Containers[0].SecurityContext
+		if containerSecurity == nil || containerSecurity.ReadOnlyRootFilesystem == nil || !*containerSecurity.ReadOnlyRootFilesystem {
+			t.Errorf("container securityContext must set readOnlyRootFilesystem: true, got: %+v", containerSecurity)
+		}
+	})
+
+	t.Run("adds no writable mount the runtime does not need", func(t *testing.T) {
+		t.Parallel()
+		proxy := guardTestProxy()
+		proxy.Spec.Listeners[0].TLS = &praxisv1alpha1.ListenerTLS{
+			CertificateRef: praxisv1alpha1.LocalReference{Name: "gw-tls"},
+		}
+		proxy.Spec.ServiceAccountName = "caller"
+		proxy.Spec.ServiceAccountTokens = []praxisv1alpha1.ServiceAccountToken{{Name: "alpha"}}
+
+		template := buildPodTemplate(proxy, "rev", configMapName(proxy, "test"), nil, "", "", nil)
+		for _, volume := range template.Spec.Volumes {
+			if volume.EmptyDir != nil {
+				t.Errorf("hardened template must add no writable volume, found emptyDir %q", volume.Name)
+			}
+		}
+		for _, mount := range template.Spec.Containers[0].VolumeMounts {
+			if !mount.ReadOnly {
+				t.Errorf("mount %q must stay read-only", mount.Name)
+			}
+		}
+	})
+}
+
 func TestReconcileConfigMap_LiveUpdates(t *testing.T) {
 	t.Parallel()
 	proxy := guardTestProxy()

@@ -256,6 +256,39 @@ The manager Deployment (`config/manager/manager.yaml`) runs:
 - leader election, health probes on `:8081`
 - resource requests 10m CPU / 64Mi memory, limits 500m / 128Mi
 
+### Generated workload pods
+
+Every Deployment the controller generates for a Proxy is hardened the same
+way, and both settings are mandatory: `ProxySpec` offers no field that
+relaxes them, and a stored Deployment carrying an older template converges
+onto the hardened one on its next reconcile.
+
+- **`securityContext.runAsNonRoot: true` on the pod.** The kubelet enforces
+  the constraint at container creation and refuses to start an image that
+  resolves to UID 0 — and it cannot verify a *named* image user at all, so
+  the controller also pins the supported runtime's numeric identity
+  (`runAsUser: 100`, `runAsGroup: 101`, the `praxis` user the image's
+  Containerfile creates). Every projected file (configuration, TLS
+  material, policy documents, file sources, service-account tokens) is
+  mounted mode 0644, so the identity needs no `fsGroup` to read them.
+- **`securityContext.readOnlyRootFilesystem: true` on the Praxis container.**
+  The workload needs no writable path: every path the runtime reads arrives
+  on a read-only volume mount, and the runtime logs to stdout. Verified
+  against the pinned release for startup, live traffic, configuration
+  reload and certificate rotation, so the controller renders no writable
+  (`emptyDir` or other) volumes — the container's writable surface is
+  nothing at all.
+
+A custom runtime image (`spec.image`) must satisfy both: tolerate running
+as the pinned uid 100 / group 101 — pinned because the kubelet cannot
+verify `runAsNonRoot` against a named image user — and tolerate a
+read-only root filesystem by keeping state in memory and logging to
+stdout. An image that would run as root, or one that writes to its own
+filesystem, fails at container creation or the first write: the rollout
+sticks, the pod reports `CreateContainerConfigError` events, and the
+Proxy's `Ready` condition stays False — rather than the pod quietly
+running privileged.
+
 The ClusterRole grants `list` and `watch` on `secrets` cluster-wide, which any
 watch-based certificate rotation requires. Treat it as a privileged grant:
 `PartialObjectMetadata` is a request-side content negotiation, not an

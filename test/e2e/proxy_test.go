@@ -104,6 +104,7 @@ var _ = Describe("Proxy runtime", func() {
 			var originalPods map[types.UID]map[string]int32
 			Eventually(func(gom Gomega, ctx context.Context) {
 				expectRuntimeReady(gom, ctx, key)
+				expectHardenedWorkload(gom, ctx, key)
 				deployment := &appsv1.Deployment{}
 				gom.Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())
 				originalTemplate = deployment.Spec.Template
@@ -368,6 +369,9 @@ var _ = Describe("Proxy runtime", func() {
 			})
 			Eventually(func(gom Gomega, ctx context.Context) {
 				expectRuntimeReady(gom, ctx, key)
+				// Replacement pods start under the same hardened
+				// security context as the original rollout.
+				expectHardenedWorkload(gom, ctx, key)
 				deployment := &appsv1.Deployment{}
 				gom.Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())
 				gom.Expect(deployment.Spec.Template).NotTo(Equal(originalTemplate))
@@ -566,6 +570,53 @@ func expectRuntimeReady(gom Gomega, ctx context.Context, key client.ObjectKey) {
 	gom.Expect(deployment.Status.ObservedGeneration).To(Equal(deployment.Generation))
 	gom.Expect(deployment.Status.UpdatedReplicas).To(Equal(int32(1)))
 	gom.Expect(deployment.Status.ReadyReplicas).To(Equal(int32(1)))
+}
+
+// expectHardenedWorkload asserts the hardened pod security every
+// generated Deployment carries — and that a Ready pod exists under it:
+// the kubelet refuses to start a container whose image would run as
+// root and cannot verify a named image user at all, so the controller
+// pins the supported runtime's numeric identity (uid 100, group 101)
+// and a running pod proves the whole contract held. The read-only root
+// filesystem is stamped onto the running pod's own spec, not just the
+// template. Both settings are mandatory, with no ProxySpec opt-out;
+// the supported runtime needs no writable path (configuration, TLS
+// material, policy documents and projected files all arrive on
+// read-only mounts), verified against the pinned release for startup,
+// live traffic, configuration reload and certificate rotation.
+func expectHardenedWorkload(gom Gomega, ctx context.Context, key client.ObjectKey) {
+	GinkgoHelper()
+	deployment := &appsv1.Deployment{}
+	gom.Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())
+	podSecurity := deployment.Spec.Template.Spec.SecurityContext
+	gom.Expect(podSecurity).NotTo(BeNil())
+	gom.Expect(podSecurity.RunAsNonRoot).NotTo(BeNil())
+	gom.Expect(*podSecurity.RunAsNonRoot).To(BeTrue(),
+		"the generated pod template must set runAsNonRoot")
+	gom.Expect(podSecurity.RunAsUser).NotTo(BeNil())
+	gom.Expect(*podSecurity.RunAsUser).To(Equal(int64(100)),
+		"the generated pod template must pin the supported runtime uid")
+	containerSecurity := deployment.Spec.Template.Spec.Containers[0].SecurityContext
+	gom.Expect(containerSecurity).NotTo(BeNil())
+	gom.Expect(containerSecurity.ReadOnlyRootFilesystem).NotTo(BeNil())
+	gom.Expect(*containerSecurity.ReadOnlyRootFilesystem).To(BeTrue(),
+		"the generated container must set readOnlyRootFilesystem")
+
+	pods := &corev1.PodList{}
+	gom.Expect(k8sClient.List(ctx, pods, client.InNamespace(key.Namespace),
+		client.MatchingLabels{"app.kubernetes.io/instance": key.Name})).To(Succeed())
+	gom.Expect(pods.Items).NotTo(BeEmpty())
+	for _, pod := range pods.Items {
+		gom.Expect(pod.Spec.SecurityContext).NotTo(BeNil(),
+			"pod %s must carry the pod security context", pod.Name)
+		gom.Expect(pod.Spec.SecurityContext.RunAsNonRoot).NotTo(BeNil())
+		gom.Expect(*pod.Spec.SecurityContext.RunAsNonRoot).To(BeTrue(),
+			"pod %s must run non-root", pod.Name)
+		gom.Expect(pod.Spec.Containers[0].SecurityContext).NotTo(BeNil())
+		gom.Expect(pod.Spec.Containers[0].SecurityContext.ReadOnlyRootFilesystem).NotTo(BeNil())
+		gom.Expect(*pod.Spec.Containers[0].SecurityContext.ReadOnlyRootFilesystem).To(BeTrue(),
+			"pod %s container must run against a read-only root filesystem", pod.Name)
+	}
 }
 
 // expectRejectedUpdateStatus asserts the condition split a rejected update

@@ -237,10 +237,11 @@ func TestBuildPodTemplate_ConfigAndTLSMounts(t *testing.T) {
 // TestReconcileProxy_UnchangedReconcileSkipsDeploymentUpdate pins the
 // CreateOrUpdate contract for the pod template: the template the
 // controller builds must equal the one the API server stores, which
-// carries defaulted fields a raw template leaves unset — an empty pod
-// securityContext and the ConfigMap/Secret volume defaultMode. A
-// mismatch makes every unchanged reconcile send a Deployment update
-// that only clears those defaults again.
+// carries defaulted fields a raw template leaves unset (the
+// ConfigMap/Secret volume defaultMode) and every security-context
+// field the hardened template renders (pod runAsNonRoot, container
+// readOnlyRootFilesystem). A mismatch makes every unchanged reconcile
+// send a Deployment update that only rewrites the difference again.
 func TestReconcileProxy_UnchangedReconcileSkipsDeploymentUpdate(t *testing.T) {
 	t.Parallel()
 
@@ -298,12 +299,20 @@ func TestReconcileProxy_UnchangedReconcileSkipsDeploymentUpdate(t *testing.T) {
 	// message on the container, and the restart policy, DNS policy,
 	// scheduler, and termination grace period on the pod. The rendered
 	// template must match every one of them, or an unchanged reconcile
-	// diffs against the stored object and churns updates.
+	// diffs against the stored object and churns updates. The hardened
+	// security contexts are rendered, not defaulted, but the simulation
+	// restates them so the test also fails if a reconcile ever drops
+	// either setting and churns it back in.
 	deploy := &appsv1.Deployment{}
 	if err := cl.Get(ctx, key, deploy); err != nil {
 		t.Fatalf("get deployment: %v", err)
 	}
-	deploy.Spec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{}
+	deploy.Spec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{
+		RunAsNonRoot: new(true),
+		RunAsUser:    new(supportedRuntimeUser),
+		RunAsGroup:   new(supportedRuntimeGroup),
+	}
+	deploy.Spec.Template.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{ReadOnlyRootFilesystem: new(true)}
 	deploy.Spec.Template.Spec.RestartPolicy = corev1.RestartPolicyAlways
 	deploy.Spec.Template.Spec.DNSPolicy = corev1.DNSClusterFirst
 	deploy.Spec.Template.Spec.SchedulerName = corev1.DefaultSchedulerName

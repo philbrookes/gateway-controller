@@ -698,7 +698,93 @@ var _ = Describe("Proxy Controller", func() {
 			gom.Expect(containers[0].Ports[0].Name).To(Equal("http"))
 			gom.Expect(containers[0].Ports[0].ContainerPort).To(Equal(int32(8080)))
 			gom.Expect(deploy.Spec.Template.Annotations).To(HaveKey("praxis.io/startup-revision"))
+			// Hardened pod security is mandatory, with no ProxySpec
+			// opt-out: every generated workload runs non-root against a
+			// read-only root filesystem, with the supported runtime's
+			// numeric identity pinned for the kubelet to verify.
+			podSecurity := deploy.Spec.Template.Spec.SecurityContext
+			gom.Expect(podSecurity).NotTo(BeNil())
+			gom.Expect(podSecurity.RunAsNonRoot).NotTo(BeNil())
+			gom.Expect(*podSecurity.RunAsNonRoot).To(BeTrue())
+			gom.Expect(podSecurity.RunAsUser).NotTo(BeNil())
+			gom.Expect(*podSecurity.RunAsUser).To(Equal(int64(100)))
+			containerSecurity := containers[0].SecurityContext
+			gom.Expect(containerSecurity).NotTo(BeNil())
+			gom.Expect(containerSecurity.ReadOnlyRootFilesystem).NotTo(BeNil())
+			gom.Expect(*containerSecurity.ReadOnlyRootFilesystem).To(BeTrue())
 		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+	})
+
+	It("converges a pre-hardening Deployment without churning it afterwards", func(ctx context.Context) {
+		proxy := validProxy("deploy-converge")
+		createProxy(ctx, proxy)
+
+		// Wait for the initial hardened publication.
+		deploy := &appsv1.Deployment{}
+		Eventually(func(gom Gomega, ctx context.Context) {
+			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), deploy)).To(Succeed())
+			gom.Expect(deploy.Spec.Template.Spec.SecurityContext).NotTo(BeNil())
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+
+		// Store the template a previous controller version generated:
+		// the same pod without the hardened security contexts. The next
+		// reconcile — enqueued by the Proxy touch below — must rewrite
+		// the stored Deployment onto the hardened template, so
+		// Deployments that already exist converge when the controller
+		// upgrades.
+		deploy.Spec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{}
+		deploy.Spec.Template.Spec.Containers[0].SecurityContext = nil
+		Expect(k8sClient.Update(ctx, deploy)).To(Succeed())
+
+		// Touching the Proxy (a metadata edit the spec-generating
+		// fields do not consume) enqueues a reconcile against the
+		// stripped stored template.
+		touch := func(ctx context.Context) {
+			got := &praxisv1alpha1.Proxy{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got)).To(Succeed())
+			annotations := got.GetAnnotations()
+			if annotations == nil {
+				annotations = map[string]string{}
+			}
+			annotations["test/integration-touch"] = fmt.Sprint(time.Now().UnixNano())
+			got.SetAnnotations(annotations)
+			Expect(k8sClient.Update(ctx, got)).To(Succeed())
+		}
+		touch(ctx)
+
+		Eventually(func(gom Gomega, ctx context.Context) {
+			converged := &appsv1.Deployment{}
+			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), converged)).To(Succeed())
+			podSecurity := converged.Spec.Template.Spec.SecurityContext
+			gom.Expect(podSecurity).NotTo(BeNil())
+			gom.Expect(podSecurity.RunAsNonRoot).NotTo(BeNil())
+			gom.Expect(*podSecurity.RunAsNonRoot).To(BeTrue())
+			gom.Expect(podSecurity.RunAsUser).NotTo(BeNil())
+			gom.Expect(*podSecurity.RunAsUser).To(Equal(int64(100)))
+			containerSecurity := converged.Spec.Template.Spec.Containers[0].SecurityContext
+			gom.Expect(containerSecurity).NotTo(BeNil())
+			gom.Expect(containerSecurity.ReadOnlyRootFilesystem).NotTo(BeNil())
+			gom.Expect(*containerSecurity.ReadOnlyRootFilesystem).To(BeTrue())
+		}).WithContext(ctx).WithTimeout(proxyReconcileTimeout).Should(Succeed())
+
+		// The stored template now equals what the controller renders, so
+		// every later reconcile is an unchanged one: touching the Proxy
+		// (a metadata edit the controller consumes only as a reconcile
+		// trigger) must leave the Deployment untouched. Nothing else in
+		// envtest writes Deployments — no kube-controller-manager, no
+		// kubelet — so a moving resource version is the controller
+		// churning an update the API server only re-defaults.
+		deploy = &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), deploy)).To(Succeed())
+		settledVersion := deploy.ResourceVersion
+
+		touch(ctx)
+		Consistently(func(gom Gomega, ctx context.Context) {
+			current := &appsv1.Deployment{}
+			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), current)).To(Succeed())
+			gom.Expect(current.ResourceVersion).To(Equal(settledVersion),
+				"an unchanged reconcile must not update the Deployment")
+		}).WithContext(ctx).WithTimeout(5 * time.Second).WithPolling(500 * time.Millisecond).Should(Succeed())
 	})
 
 	It("keeps replacement pods unready until the listener readiness probe succeeds", func(ctx context.Context) {

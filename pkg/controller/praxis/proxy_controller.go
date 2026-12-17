@@ -43,6 +43,15 @@ const (
 	// volumeDefaultMode mirrors the mode the API server defaults
 	// ConfigMap and Secret volumes to when it is left unset.
 	volumeDefaultMode = 0o644
+	// supportedRuntimeUser and supportedRuntimeGroup are the numeric
+	// identity the supported runtime image runs as (its Containerfile
+	// creates the `praxis` user: uid 100, group 101). The kubelet
+	// cannot verify runAsNonRoot against the image's named user, so the
+	// controller pins the identity for the kubelet to check against; a
+	// custom runtime image must tolerate running as this user and
+	// group.
+	supportedRuntimeUser  = int64(100)
+	supportedRuntimeGroup = int64(101)
 	// tlsCertificateKey and tlsPrivateKeyKey are the keys a
 	// kubernetes.io/tls Secret carries; the Deployment mounts them at
 	// the paths the rendered config points Praxis at.
@@ -944,13 +953,25 @@ func buildPodTemplate(proxy *praxisv1alpha1.Proxy, revision, cmName string, proj
 	volumes, mounts := buildVolumes(proxy, cmName, projections, policyDocsCMName, tokens)
 	gracePeriod := defaultTerminationGracePeriod
 	container := corev1.Container{
-		Name:                     containerName,
-		Image:                    proxy.Spec.Image,
-		Command:                  []string{containerName},
-		Args:                     []string{"--config", configMountPath + "/" + configFileName},
-		Ports:                    buildContainerPorts(proxy, primary),
-		VolumeMounts:             mounts,
-		Env:                      buildEnvVars(proxy),
+		Name:         containerName,
+		Image:        proxy.Spec.Image,
+		Command:      []string{containerName},
+		Args:         []string{"--config", configMountPath + "/" + configFileName},
+		Ports:        buildContainerPorts(proxy, primary),
+		VolumeMounts: mounts,
+		Env:          buildEnvVars(proxy),
+		// The root filesystem is read-only for the whole container:
+		// every path Praxis reads (configuration, TLS material, policy
+		// documents, projected files and tokens) arrives through a
+		// read-only volume mount, and the supported runtime image needs
+		// no writable path — verified against the pinned release for
+		// startup, live traffic, configuration reload and certificate
+		// rotation. An image that writes to its own filesystem fails at
+		// the first such write instead of quietly weakening the
+		// restriction; there is no opt-out.
+		SecurityContext: &corev1.SecurityContext{
+			ReadOnlyRootFilesystem: new(true),
+		},
 		ReadinessProbe:           buildReadinessProbe(proxy, primary),
 		ImagePullPolicy:          corev1.PullIfNotPresent,
 		TerminationMessagePath:   corev1.TerminationMessagePathDefault,
@@ -973,11 +994,20 @@ func buildPodTemplate(proxy *praxisv1alpha1.Proxy, revision, cmName string, proj
 			DNSPolicy:                     corev1.DNSClusterFirst,
 			TerminationGracePeriodSeconds: &gracePeriod,
 			SchedulerName:                 corev1.DefaultSchedulerName,
-			// The API server defaults an unset pod securityContext to
-			// the empty value on the stored template; emit it explicitly
-			// so an unchanged reconcile does not clear it and send a
-			// Deployment update the API server only absorbs as a no-op.
-			SecurityContext: &corev1.PodSecurityContext{},
+			// Praxis pods never run as root. The kubelet enforces the
+			// constraint at container creation, refusing to start an
+			// image that resolves to UID 0 — and it cannot verify a
+			// named image user at all, so the supported runtime's
+			// numeric identity (uid 100, group 101) is pinned here for
+			// the check; an image that would run as root fails the
+			// rollout with CreateContainerConfigError instead of the
+			// pod quietly running privileged. The setting is mandatory:
+			// ProxySpec offers no field to relax it.
+			SecurityContext: &corev1.PodSecurityContext{
+				RunAsNonRoot: new(true),
+				RunAsUser:    new(supportedRuntimeUser),
+				RunAsGroup:   new(supportedRuntimeGroup),
+			},
 		},
 	}
 }

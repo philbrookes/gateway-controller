@@ -125,7 +125,11 @@ proxy.praxis.io/demo created
 
 The image above is the digest-pinned runtime the e2e suite uses
 (`PRAXIS_E2E_IMAGE` in the Makefile); any Praxis runtime image your operator
-approves works.
+approves works, as long as it meets the runtime contract: it must tolerate
+running as the pinned uid 100 / group 101 and a read-only root filesystem,
+because every generated pod runs with `runAsNonRoot: true` and
+`readOnlyRootFilesystem: true` (see the
+[operations guide](operations.md#generated-workload-pods)).
 
 ## 3. Watch it converge
 
