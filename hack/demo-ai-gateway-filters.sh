@@ -52,6 +52,9 @@
 #                        clean up nothing)
 #   DEMO_ASSUME_TTY=1    read prompts and pauses from stdin without a tty
 #   DEMO_NAMESPACE       demo namespace (default praxis-aigw-demo)
+#   DEMO_NAMESPACE_REPLACE=1  replace an existing demo namespace without
+#                        asking; without it an interactive run still asks,
+#                        and an unattended run refuses and exits
 #   PRAXIS_AI_IMAGE      Praxis data-plane image (digest-pinned default)
 #   E2E_MOCK_IMAGE       python image for the mocked upstreams
 #   E2E_CLIENT_IMAGE     curl image for the demo requests
@@ -170,6 +173,13 @@ case "$CLEANUP" in
     auto | always | never) ;;
     *)
         echo "DEMO_CLEANUP must be auto, always, or never" >&2
+        exit 2
+        ;;
+esac
+case "${DEMO_NAMESPACE_REPLACE:-0}" in
+    0 | 1) ;;
+    *)
+        echo "DEMO_NAMESPACE_REPLACE must be 0 or 1" >&2
         exit 2
         ;;
 esac
@@ -333,14 +343,22 @@ case "$CLUSTER_MODE" in
         if have_kind_cluster "$CLUSTER_NAME"; then
             note "a kind cluster named '$CLUSTER_NAME' already exists, so this run"
             note "reuses it — and will not offer to delete it at the end"
-        else
-            cluster_created=1
         fi
         say "Creating the cluster and deploying the controller onto it:"
         say "make kind-up builds the manager from this checkout, creates the"
         say "kind cluster, installs MetalLB, and waits for the rollout. This"
         say "takes a few minutes ..."
-        (cd "$repo_root" && make kind-up KIND_CLUSTER_NAME="$CLUSTER_NAME") </dev/null
+        # setup-kind.sh reports whether it created the cluster or reused an
+        # existing one (KIND_CLUSTER_CREATED=0|1). Trust that marker over
+        # the inventory snapshot above: another invocation can create the
+        # cluster between the snapshot and this call, and only a cluster
+        # this run is confirmed to have created may be deleted at the end.
+        # A missing marker means the run deletes nothing.
+        kind_up_log="$(mktemp)"
+        (cd "$repo_root" && make kind-up KIND_CLUSTER_NAME="$CLUSTER_NAME") </dev/null 2>&1 | tee "$kind_up_log"
+        cluster_created="$(sed -n 's/^KIND_CLUSTER_CREATED=\([01]\)$/\1/p' "$kind_up_log" | tail -n 1)"
+        cluster_created="${cluster_created:-0}"
+        rm -f "$kind_up_log"
         KCONTEXT="kind-$CLUSTER_NAME"
         ;;
     existing)
@@ -447,7 +465,23 @@ if kubectl get namespace "$NS" >/dev/null 2>&1; then
     # if another run swaps the namespace out from under this one before the
     # delete lands, the precondition fails instead of taking its successor.
     existing_ns_uid="$(kubectl get namespace "$NS" -o jsonpath='{.metadata.uid}')"
-    if ask_yesno "Namespace '$NS' already exists; delete and recreate it" yes; then
+    replace_namespace=0
+    if [[ "${DEMO_NAMESPACE_REPLACE:-0}" == "1" ]]; then
+        # Explicit opt-in: replacing a whole namespace destroys everything
+        # in it, so an unattended run refuses unless the caller said so,
+        # and an explicit knob answers for the caller directly.
+        replace_namespace=1
+    elif is_interactive; then
+        if ask_yesno "Namespace '$NS' already exists; delete and recreate it" yes; then
+            replace_namespace=1
+        fi
+    else
+        echo "namespace '$NS' already exists; an unattended run refuses to" >&2
+        echo "replace it — rerun with DEMO_NAMESPACE_REPLACE=1 to opt in, or" >&2
+        echo "with DEMO_NAMESPACE=<something fresh> or delete it by hand first" >&2
+        exit 1
+    fi
+    if ((replace_namespace)); then
         say "Deleting namespace $NS (waiting for it to disappear) ..."
         delete_demo_namespace "$NS" "$existing_ns_uid"
     else
@@ -594,197 +628,15 @@ openssl x509 -req -in "$workdir/server.csr" \
 kubectl -n "$NS" create secret tls nemo-service-tls \
     --cert="$workdir/server.crt" --key="$workdir/server.key"
 
-# The mock server script. Two modes from the same image: an "echo" backend
-# that answers Chat Completions and Anthropic Messages requests with canned
-# documents embedding the request it answered (so the client sees what the
-# upstream saw), and a "nemo" TLS backend that answers every guardrail check
-# with the "passed" verdict contract. Both log each request as a JSON line,
-# so pod logs double as a request journal. The e2e suite mounts the same
-# script from test/e2e/proxy_ai_gateway_chains_test.go.
-cat >"$workdir/mock.py" <<'PY'
-"""Mock upstream backends for the AI Gateway filter-chain e2e fixtures.
-
-Two modes:
-
-  echo - plain HTTP server that records every request (method, path,
-         headers, body) and answers with a canned document shaped by the
-         request path: POST /v1/chat/completions gets an OpenAI Chat
-         Completion, POST /v1/messages gets an Anthropic Messages
-         response, and any other path gets a generic echo document. Every
-         canned body embeds the recorded request under _request, so
-         client-side assertions can check exactly what reached the
-         upstream and what it looked like when it arrived.
-
-  nemo - HTTPS server standing in for the NeMo guardrails service: every
-         request is answered with the pass verdict contract
-         {"status":"passed","content":"safe"} and the received
-         Authorization header is logged, proving the guardrail callouts
-         present the projected service-account token as a bearer
-         credential.
-
-Every request is also logged to stdout as one JSON line with the full
-recorded request, so pod logs double as a request journal for scenarios
-where the response body cannot carry the echo back (translated
-responses drop unknown fields).
-
-Run inside a test fixture container:
-
-    python3 /opt/mock/mock.py echo    # PORT=8080
-    python3 /opt/mock/mock.py nemo    # PORT=8443, TLS profile expected
-"""
-
-import datetime
-import json
-import os
-import socket
-import ssl
-import sys
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-CHAT_CONTENT = "hello from the mock chat completions backend"
-MESSAGES_CONTENT = "hello from the mock messages backend"
-
-NEMO_VERDICT = {"status": "passed", "content": "safe"}
-
-
-def record(handler, body):
-    """Snapshot the inbound request: method, path, headers, parsed body."""
-    headers = {}
-    for key, value in handler.headers.items():
-        headers[key.lower()] = value
-    parsed = None
-    if body:
-        try:
-            parsed = json.loads(body)
-        except ValueError:
-            parsed = body.decode("utf-8", "replace")
-    return {
-        "method": handler.command,
-        "path": handler.path,
-        "headers": headers,
-        "body": parsed,
-    }
-
-
-def log(recorded):
-    """One JSON journal line per request; pod logs make assertions easy."""
-    stamped = {"ts": datetime.datetime.now(datetime.timezone.utc).isoformat()}
-    stamped.update(recorded)
-    sys.stdout.write(json.dumps(stamped) + "\n")
-    sys.stdout.flush()
-
-
-def _body_dict(recorded):
-    body = recorded.get("body")
-    return body if isinstance(body, dict) else {}
-
-
-def chat_completion(recorded):
-    """Canned OpenAI Chat Completion, echoing the recorded request."""
-    return {
-        "id": "chatcmpl-mock",
-        "object": "chat.completion",
-        "created": 1733000000,
-        "model": _body_dict(recorded).get("model", "mock-model"),
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": CHAT_CONTENT},
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
-        "_request": recorded,
-    }
-
-
-def messages_response(recorded):
-    """Canned Anthropic Messages response, echoing the recorded request."""
-    return {
-        "id": "msg_mock",
-        "type": "message",
-        "role": "assistant",
-        "model": _body_dict(recorded).get("model", "mock-model"),
-        "content": [{"type": "text", "text": MESSAGES_CONTENT}],
-        "stop_reason": "end_turn",
-        "stop_sequence": None,
-        "usage": {"input_tokens": 3, "output_tokens": 2},
-        "_request": recorded,
-    }
-
-
-class MockHandler(BaseHTTPRequestHandler):
-    """Serves canned bodies in echo mode and verdicts in nemo mode."""
-
-    protocol_version = "HTTP/1.1"
-
-    # "echo" answers with canned upstream documents that embed the recorded
-    # request; "nemo" answers every call with the guardrail pass verdict.
-    mode = "echo"
-
-    def answer(self):
-        length = self.headers.get("Content-Length")
-        body = self.rfile.read(int(length or 0)) if length else b""
-        recorded = record(self, body)
-        log(recorded)
-        if self.mode == "nemo":
-            doc = dict(NEMO_VERDICT)
-        else:
-            path = recorded["path"].split("?", 1)[0]
-            if path == "/v1/chat/completions":
-                doc = chat_completion(recorded)
-            elif path == "/v1/messages":
-                doc = messages_response(recorded)
-            else:
-                doc = {"echo": True, "_request": recorded}
-        payload = json.dumps(doc).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    do_POST = answer
-    do_GET = answer
-    do_PUT = answer
-
-    def log_message(self, fmt, *args):
-        """Suppress the default stderr line; the JSON journal covers it."""
-
-
-class NemoHandler(MockHandler):
-    mode = "nemo"
-
-
-class DualStackHTTPServer(ThreadingHTTPServer):
-    """Bind once, serve both families: an IPv6 socket with V6ONLY off
-    answers on IPv6 pod addresses and IPv4-mapped clients alike, which
-    the IPv6-primary e2e cluster requires (its kubelet probes target the
-    pod's IPv6 address, never served by an IPv4 wildcard bind)."""
-
-    address_family = socket.AF_INET6
-
-    def server_bind(self):
-        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        super().server_bind()
-
-
-def main():
-    mode = sys.argv[1] if len(sys.argv) > 1 else "echo"
-    port = int(os.environ.get("PORT", "8080"))
-    handler = NemoHandler if mode == "nemo" else MockHandler
-    server = DualStackHTTPServer(("::", port), handler)
-    if mode == "nemo":
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain("/opt/mock/certs/tls.crt", "/opt/mock/certs/tls.key")
-        server.socket = context.wrap_socket(server.socket, server_side=True)
-    server.serve_forever()
-
-
-if __name__ == "__main__":
-    main()
-PY
-kubectl -n "$NS" create configmap mock-server --from-file=mock.py="$workdir/mock.py"
+# The mock server script, shared with the e2e suite: the demo and the
+# tests deploy the very same file, so the journal contract and the
+# credential redaction cannot drift apart between the two.
+mock_script="$repo_root/test/e2e/testdata/mock.py"
+if [[ ! -r "$mock_script" ]]; then
+    echo "mock server fixture not found: $mock_script" >&2
+    exit 1
+fi
+kubectl -n "$NS" create configmap mock-server --from-file=mock.py="$mock_script"
 
 # The two mock Deployments: the echo backend every routed request hits, and
 # the TLS NeMo stand-in the guardrail callouts dial.
@@ -1655,8 +1507,21 @@ PY
     python3 -m json.tool "$workdir/guardrails.json"
     echo "-- the guardrail callouts the mock NeMo service received --"
     kubectl -n "$NS" logs deployment/nemo-mock >"$workdir/nemo-journal.log"
-    python3 - "$workdir/nemo-journal.log" <<'PY'
-import hashlib, json, sys
+    # The mock fingerprints the bearer credential in its journal (see the
+    # fixture's docstring), so the token never reaches the pod logs or this
+    # transcript. Prove identity by comparing that fingerprint with one the
+    # proxy pod itself computed from the mounted token: only the digest
+    # crosses the exec stream.
+    nemo_token_path="/var/run/praxis/service-account-tokens/nemo/token"
+    mounted_digest="$(kubectl -n "$NS" exec deploy/guardrails -c praxis -- \
+        /bin/sh -c "test -r '$nemo_token_path' && sha256sum < '$nemo_token_path'" \
+        | awk '{print $1}')"
+    if [[ -z "$mounted_digest" ]]; then
+        echo "could not fingerprint the mounted nemo token in the proxy pod" >&2
+        exit 1
+    fi
+    python3 - "$workdir/nemo-journal.log" "$mounted_digest" <<'PY'
+import json, sys
 
 records = []
 for line in open(sys.argv[1]):
@@ -1667,6 +1532,7 @@ for line in open(sys.argv[1]):
         records.append(json.loads(line))
     except ValueError:
         continue
+expected_auth = "Bearer sha256:" + sys.argv[2]
 
 # The guardrail callouts carry an explicit rail_types marker: match one
 # journal record per phase by that marker instead of counting callouts,
@@ -1691,24 +1557,24 @@ assert output_phase is not None, "the output guardrail phase never called out"
 # answer, so a mislabelled callout cannot stand in for the real phase.
 for phase, rec, role in (("input", input_phase, "user"),
                          ("output", output_phase, "assistant")):
-    messages = (rec.get("body") or {}).get("messages") or []
+    body = rec.get("body") or {}
+    messages = body.get("messages") or []
     assert any(m.get("role") == role for m in messages), \
         "the %s guardrail phase carried no %s message: %r" % (phase, role, messages)
 
-# Show both phases with the live token reduced to a one-way fingerprint:
-# the projected credential must not survive in demo transcripts.
+# Each phase must have presented exactly the projected service-account
+# token: the journal's fingerprint must equal the digest the proxy pod
+# computed from its mounted token file. A different JWT-shaped value
+# fails this comparison.
 for phase, rec in (("input", input_phase), ("output", output_phase)):
-    headers = dict(rec["headers"])
-    auth = headers.get("authorization", "")
-    assert auth.startswith("Bearer "), \
-        "the %s guardrail callout presented no bearer credential" % phase
-    assert len(auth.split(" ", 1)[1].split(".")) == 3, \
-        "the %s callout bearer is not the projected service-account JWT" % phase
-    headers["authorization"] = "Bearer sha256:" + hashlib.sha256(
-        auth.encode()).hexdigest()[:16]
-    print(json.dumps({**rec, "headers": headers}, indent=2))
-print("OK: both phases called out over TLS presenting the projected")
-print("   service-account token (fingerprinted above) as the bearer credential")
+    auth = (rec.get("headers") or {}).get("authorization", "")
+    assert auth == expected_auth, \
+        "the %s callout did not present the projected service-account " \
+        "token (journal fingerprint: %r)" % (phase, auth)
+    print(json.dumps(rec, indent=2))
+print("OK: both phases called out over TLS presenting exactly the projected")
+print("   service-account token (fingerprinted in the journal above, matching")
+print("   the digest computed from the token mounted into the proxy pod)")
 PY
 fi
 

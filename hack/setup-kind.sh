@@ -32,12 +32,16 @@ KIND_PROVIDER="${KIND_EXPERIMENTAL_PROVIDER:-$(basename "${CONTAINER_ENGINE}")}"
 create_cluster() {
     if KIND_EXPERIMENTAL_PROVIDER="${KIND_PROVIDER}" ${KIND} get clusters 2>/dev/null | grep -Fx -- "${CLUSTER_NAME}" > /dev/null; then
         echo "==> Cluster '${CLUSTER_NAME}' already exists, reusing."
+        # Machine-readable ownership marker for callers (the demo): this
+        # run must not delete a cluster it did not create.
+        echo "KIND_CLUSTER_CREATED=0"
     else
         echo "==> Creating KIND cluster '${CLUSTER_NAME}'..."
         KIND_EXPERIMENTAL_PROVIDER="${KIND_PROVIDER}" ${KIND} create cluster \
             --name "${CLUSTER_NAME}" \
             --config "${KIND_CONFIG}" \
             --wait 60s
+        echo "KIND_CLUSTER_CREATED=1"
     fi
 }
 

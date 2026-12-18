@@ -153,10 +153,9 @@ drifted builder yields a proxy that fails in status, loudly.
 ## Mocked upstream backends and route serving
 
 Every route terminates in a mocked upstream so the specs can prove responses
-are served as expected. Two backends run one shared script (`mockScript` in
-the test file, byte-identical to the script the demo deploys — the const was
-extracted from the demo's heredoc programmatically and re-diffed against it;
-keep the two in sync):
+are served as expected. Two backends run one shared script — the single
+fixture `test/e2e/testdata/mock.py`, embedded as `mockScript` by the suite
+and deployed as-is by the demo, so the two consumers cannot drift apart:
 
 - an **echo backend** (Service `mock-echo`, port 8080): plain HTTP,
   recording every request (method, path, headers, body) into the response
@@ -174,7 +173,11 @@ double as a request journal — the fallback proof where translated answers
 drop the `_request` echo (the anthropic candidate's journal record shows the
 translated `/v1/messages` request with the candidate's api key and content
 blocks) and the record of the guardrail callouts (`/v1/checks` with the
-projected service-account JWT presented as a bearer).
+projected service-account JWT presented as a bearer). The NeMo stand-in
+never journals the credential itself: the Authorization header is reduced
+to `Bearer sha256:<digest of the credential>` at record time, and the
+proofs compare that digest with one the proxy pod computed from the
+mounted token file.
 
 What each route's request proves:
 

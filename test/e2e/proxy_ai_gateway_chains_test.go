@@ -21,6 +21,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -111,8 +112,8 @@ import (
 //     Envoy's ExtProc mode carried it on the protocol.
 //
 // Every route is then exercised against a mocked upstream: each spec deploys
-// a mock echo backend (mockScript below, byte-identical to the script
-// hack/demo-ai-gateway-filters.sh deploys) answering Chat Completions and
+// a mock echo backend (mockScript, the shared test/e2e/testdata/mock.py
+// fixture the demo also deploys) answering Chat Completions and
 // Anthropic Messages requests with canned documents that embed the request
 // it answered, and the guardrail fixture's NeMo Service selects a TLS mock
 // answering every guardrail check with the pass verdict. Each spec sends a
@@ -163,7 +164,7 @@ const (
 	aiGatewayMaxBodyBytes = int64(1048576 * 10)
 
 	// mockImageDigest is the pinned Python 3.13 Alpine image the mocked
-	// upstream backends run on (the mockScript below). Pinned by digest like
+	// upstream backends run on (the shared mockScript fixture). Pinned by digest like
 	// the runtime images so the fixtures never depend on a mutable tag, and
 	// preloadable into the kind node by digest. E2E_MOCK_IMAGE overrides it
 	// (the E2E_CLIENT_IMAGE convention), and make test-e2e sets it.
@@ -191,193 +192,14 @@ func mockImage() string {
 	return cmp.Or(os.Getenv("E2E_MOCK_IMAGE"), mockImageDigest)
 }
 
-// mockScript is the mock server both backends run, embedded here
-// byte-identical to the script hack/demo-ai-gateway-filters.sh deploys
-// (extracted and diffed against the demo's heredoc; keep the two in
-// sync or copy the demo's script back over). Its module docstring
-// documents the two modes and the JSON journal contract.
-const mockScript = `"""Mock upstream backends for the AI Gateway filter-chain e2e fixtures.
-
-Two modes:
-
-  echo - plain HTTP server that records every request (method, path,
-         headers, body) and answers with a canned document shaped by the
-         request path: POST /v1/chat/completions gets an OpenAI Chat
-         Completion, POST /v1/messages gets an Anthropic Messages
-         response, and any other path gets a generic echo document. Every
-         canned body embeds the recorded request under _request, so
-         client-side assertions can check exactly what reached the
-         upstream and what it looked like when it arrived.
-
-  nemo - HTTPS server standing in for the NeMo guardrails service: every
-         request is answered with the pass verdict contract
-         {"status":"passed","content":"safe"} and the received
-         Authorization header is logged, proving the guardrail callouts
-         present the projected service-account token as a bearer
-         credential.
-
-Every request is also logged to stdout as one JSON line with the full
-recorded request, so pod logs double as a request journal for scenarios
-where the response body cannot carry the echo back (translated
-responses drop unknown fields).
-
-Run inside a test fixture container:
-
-    python3 /opt/mock/mock.py echo    # PORT=8080
-    python3 /opt/mock/mock.py nemo    # PORT=8443, TLS profile expected
-"""
-
-import datetime
-import json
-import os
-import socket
-import ssl
-import sys
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-CHAT_CONTENT = "hello from the mock chat completions backend"
-MESSAGES_CONTENT = "hello from the mock messages backend"
-
-NEMO_VERDICT = {"status": "passed", "content": "safe"}
-
-
-def record(handler, body):
-    """Snapshot the inbound request: method, path, headers, parsed body."""
-    headers = {}
-    for key, value in handler.headers.items():
-        headers[key.lower()] = value
-    parsed = None
-    if body:
-        try:
-            parsed = json.loads(body)
-        except ValueError:
-            parsed = body.decode("utf-8", "replace")
-    return {
-        "method": handler.command,
-        "path": handler.path,
-        "headers": headers,
-        "body": parsed,
-    }
-
-
-def log(recorded):
-    """One JSON journal line per request; pod logs make assertions easy."""
-    stamped = {"ts": datetime.datetime.now(datetime.timezone.utc).isoformat()}
-    stamped.update(recorded)
-    sys.stdout.write(json.dumps(stamped) + "\n")
-    sys.stdout.flush()
-
-
-def _body_dict(recorded):
-    body = recorded.get("body")
-    return body if isinstance(body, dict) else {}
-
-
-def chat_completion(recorded):
-    """Canned OpenAI Chat Completion, echoing the recorded request."""
-    return {
-        "id": "chatcmpl-mock",
-        "object": "chat.completion",
-        "created": 1733000000,
-        "model": _body_dict(recorded).get("model", "mock-model"),
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": CHAT_CONTENT},
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
-        "_request": recorded,
-    }
-
-
-def messages_response(recorded):
-    """Canned Anthropic Messages response, echoing the recorded request."""
-    return {
-        "id": "msg_mock",
-        "type": "message",
-        "role": "assistant",
-        "model": _body_dict(recorded).get("model", "mock-model"),
-        "content": [{"type": "text", "text": MESSAGES_CONTENT}],
-        "stop_reason": "end_turn",
-        "stop_sequence": None,
-        "usage": {"input_tokens": 3, "output_tokens": 2},
-        "_request": recorded,
-    }
-
-
-class MockHandler(BaseHTTPRequestHandler):
-    """Serves canned bodies in echo mode and verdicts in nemo mode."""
-
-    protocol_version = "HTTP/1.1"
-
-    # "echo" answers with canned upstream documents that embed the recorded
-    # request; "nemo" answers every call with the guardrail pass verdict.
-    mode = "echo"
-
-    def answer(self):
-        length = self.headers.get("Content-Length")
-        body = self.rfile.read(int(length or 0)) if length else b""
-        recorded = record(self, body)
-        log(recorded)
-        if self.mode == "nemo":
-            doc = dict(NEMO_VERDICT)
-        else:
-            path = recorded["path"].split("?", 1)[0]
-            if path == "/v1/chat/completions":
-                doc = chat_completion(recorded)
-            elif path == "/v1/messages":
-                doc = messages_response(recorded)
-            else:
-                doc = {"echo": True, "_request": recorded}
-        payload = json.dumps(doc).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    do_POST = answer
-    do_GET = answer
-    do_PUT = answer
-
-    def log_message(self, fmt, *args):
-        """Suppress the default stderr line; the JSON journal covers it."""
-
-
-class NemoHandler(MockHandler):
-    mode = "nemo"
-
-
-class DualStackHTTPServer(ThreadingHTTPServer):
-    """Bind once, serve both families: an IPv6 socket with V6ONLY off
-    answers on IPv6 pod addresses and IPv4-mapped clients alike, which
-    the IPv6-primary e2e cluster requires (its kubelet probes target the
-    pod's IPv6 address, never served by an IPv4 wildcard bind)."""
-
-    address_family = socket.AF_INET6
-
-    def server_bind(self):
-        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        super().server_bind()
-
-
-def main():
-    mode = sys.argv[1] if len(sys.argv) > 1 else "echo"
-    port = int(os.environ.get("PORT", "8080"))
-    handler = NemoHandler if mode == "nemo" else MockHandler
-    server = DualStackHTTPServer(("::", port), handler)
-    if mode == "nemo":
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain("/opt/mock/certs/tls.crt", "/opt/mock/certs/tls.key")
-        server.socket = context.wrap_socket(server.socket, server_side=True)
-    server.serve_forever()
-
-
-if __name__ == "__main__":
-    main()
-`
+// mockScript is the mock server both backends run: the single shared
+// fixture test/e2e/testdata/mock.py, which hack/demo-ai-gateway-filters.sh
+// deploys from the same file, so the suite and the demo cannot drift
+// apart. Its module docstring documents the two modes, the bearer
+// redaction, and the JSON journal contract.
+//
+//go:embed testdata/mock.py
+var mockScript string
 
 // ---------------------------------------------------------------------------
 // Mocked upstream backends
@@ -390,7 +212,7 @@ func mockPodLabels(name string) map[string]string {
 }
 
 // mockScriptConfigMap builds the ConfigMap every mock container mounts at
-// /opt/mock: one file, the same script the demo deploys, byte-identical so
+// /opt/mock: one file, the shared mock.py fixture the demo deploys too, so
 // the two deployments cannot drift apart.
 func mockScriptConfigMap(namespace string) *corev1.ConfigMap {
 	return &corev1.ConfigMap{
@@ -1682,18 +1504,38 @@ var _ = Describe("AI Gateway Controller filter chains", func() {
 			Expect(requestBody(request)["model"]).To(Equal("openai-example-model"))
 
 			By("having called out to the guardrail service over TLS as the caller identity")
+			// The NeMo stand-in fingerprints the bearer credential it
+			// receives (its module docstring records the contract), so this
+			// proof never touches the live token: it matches one journal
+			// record per guardrail phase by the explicit rail_types marker
+			// the callouts carry, cross-checks each phase through its
+			// message role, and compares the fingerprinted credential with
+			// the digest the proxy pod itself computed from the mounted
+			// token file.
 			checks := journalEntriesWithPath(mockJournal(ctx, namespace.Name, nemoMockName), "/v1/checks")
-			Expect(len(checks)).To(BeNumerically(">=", 2),
-				"both guardrail phases must call out, got %d callouts", len(checks))
-			for _, entry := range checks {
-				auth, ok := requestHeaders(entry)["authorization"].(string)
-				Expect(ok).To(BeTrue(),
-					"a guardrail callout passed no bearer credential: %v", entry)
-				Expect(strings.HasPrefix(auth, "Bearer ")).To(BeTrue(),
-					"the guarded headers filter must have stripped the caller's credential: %q", auth)
-				token := strings.TrimPrefix(auth, "Bearer ")
-				Expect(strings.Split(token, ".")).To(HaveLen(3),
-					"the credential must be the projected service-account JWT: %q", token)
+			mountedDigest := mountedFileDigestInPod(ctx, namespace.Name, tokenPath)
+			wantAuth := "Bearer sha256:" + mountedDigest
+			for _, phase := range []struct{ rail, role string }{
+				{rail: "input", role: "user"},
+				{rail: "output", role: "assistant"},
+			} {
+				matched := journalEntriesWithRail(checks, phase.rail)
+				Expect(matched).NotTo(BeEmpty(),
+					"the %s guardrail phase never called out: %d journal records",
+					phase.rail, len(checks))
+				for _, entry := range matched {
+					Expect(journalHasMessageRole(entry, phase.role)).To(BeTrue(),
+						"the %s guardrail phase carried no %s message: %v",
+						phase.rail, phase.role, entry)
+					auth, ok := requestHeaders(entry)["authorization"].(string)
+					Expect(ok).To(BeTrue(),
+						"the %s guardrail callout presented no bearer credential: %v",
+						phase.rail, entry)
+					Expect(auth).To(Equal(wantAuth),
+						"the %s callout did not present the projected service-account token "+
+							"(the journal carries only its sha256 fingerprint): %q",
+						phase.rail, auth)
+				}
 			}
 		})
 })
@@ -1920,17 +1762,15 @@ func expectTokenProjection(key client.ObjectKey, tokenPath string) {
 	ExpectWithOffset(1, *token.ExpirationSeconds).To(Equal(int64(3600)))
 }
 
-// checkMountedFileInPod affirms the file resolved in the rendered config is
-// a real file in the running container with the expected content, readable
-// by the runtime user: the exec runs as the container's own user (the
-// Praxis image runs non-root), so the read itself is the permission check.
-// The praxis-ai build reads some of these files at initialization, but
-// lazily-selected files only open at request time, which is why the fixtures
-// check the mounts explicitly.
-func checkMountedFileInPod(ctx context.Context, namespace, path, wantContent string) {
+// mountedFileDigestInPod returns the sha256 the runtime image itself
+// computed for a file mounted into the Praxis container, readable by the
+// runtime user: the exec runs as the container's own user (the Praxis
+// image runs non-root), so the read itself is the permission check. Only
+// the digest crosses the exec stream, so secrets mounted in the pod (the
+// projected service-account token) never enter the test output.
+func mountedFileDigestInPod(ctx context.Context, namespace, path string) string {
 	GinkgoHelper()
 	pod := solePraxisPod(ctx, namespace)
-	digest := sha256.Sum256([]byte(wantContent))
 	script := fmt.Sprintf("test -r %s && sha256sum < %s", strconv.Quote(path), strconv.Quote(path))
 	stdout, stderr, err := execInPraxisPod(ctx, namespace, pod, "/bin/sh", "-c", script)
 	if err != nil {
@@ -1948,15 +1788,28 @@ func checkMountedFileInPod(ctx context.Context, namespace, path, wantContent str
 	fields := strings.Fields(stdout)
 	ExpectWithOffset(1, fields).ToNot(BeEmpty(),
 		"sha256sum of %s in pod %s produced no output", path, pod)
-	ExpectWithOffset(1, fields[0]).To(Equal(hex.EncodeToString(digest[:])),
-		"mounted content of %s in pod %s differs from the expected bytes", path, pod)
+	return fields[0]
+}
+
+// checkMountedFileInPod affirms the file resolved in the rendered config is
+// a real file in the running container with the expected content, readable
+// by the runtime user. The praxis-ai build reads some of these files at
+// initialization, but lazily-selected files only open at request time,
+// which is why the fixtures check the mounts explicitly.
+func checkMountedFileInPod(ctx context.Context, namespace, path, wantContent string) {
+	GinkgoHelper()
+	digest := sha256.Sum256([]byte(wantContent))
+	ExpectWithOffset(1, mountedFileDigestInPod(ctx, namespace, path)).
+		To(Equal(hex.EncodeToString(digest[:])),
+			"mounted content of %s differs from the expected bytes", path)
 }
 
 // checkMountedTokenInPod asserts the projected service-account token is
 // readable and looks like a Kubernetes-issued JWT: three base64url segments.
 // The API server issues and rotates the exact bytes, so — unlike the
 // ConfigMap and Secret sources — the fixture checks the token's shape, not
-// fixed content.
+// fixed content. The token is a live credential, so failure messages
+// report its digest, never the bytes.
 func checkMountedTokenInPod(ctx context.Context, namespace, path string) {
 	GinkgoHelper()
 	pod := solePraxisPod(ctx, namespace)
@@ -1964,12 +1817,15 @@ func checkMountedTokenInPod(ctx context.Context, namespace, path string) {
 		fmt.Sprintf("test -r %s && cat %s", strconv.Quote(path), strconv.Quote(path)))
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(),
 		"token %s must be readable by the runtime user", path)
-	segments := strings.Split(strings.TrimSpace(stdout), ".")
+	token := strings.TrimSpace(stdout)
+	digest := sha256.Sum256([]byte(token))
+	redacted := "sha256:" + hex.EncodeToString(digest[:])
+	segments := strings.Split(token, ".")
 	ExpectWithOffset(1, segments).To(HaveLen(3),
-		"a Kubernetes JWT has three dot-separated segments, got %q", stdout)
+		"a Kubernetes JWT has three dot-separated segments (token sha256: %s)", redacted)
 	for _, segment := range segments {
 		ExpectWithOffset(1, segment).To(MatchRegexp(`^[A-Za-z0-9_-]+$`),
-			"token segment is not base64url-encoded: %q", segment)
+			"token segment is not base64url-encoded (token sha256: %s)", redacted)
 	}
 }
 
@@ -2228,4 +2084,43 @@ func journalEntriesWithPath(entries []map[string]any, path string) []map[string]
 		}
 	}
 	return matching
+}
+
+// journalEntriesWithRail narrows a NeMo check journal to the records whose
+// body carries the given guardrails.rail_types phase marker. The callouts
+// label themselves this way, so a repeated input callout cannot stand in
+// for a missing output phase the way a record count could.
+func journalEntriesWithRail(entries []map[string]any, rail string) []map[string]any {
+	GinkgoHelper()
+	matching := []map[string]any{}
+	for _, entry := range entries {
+		body, _ := entry["body"].(map[string]any)
+		guardrails, _ := body["guardrails"].(map[string]any)
+		raw, _ := guardrails["rail_types"].([]any)
+		for _, candidate := range raw {
+			if value, _ := candidate.(string); value == rail {
+				matching = append(matching, entry)
+				break
+			}
+		}
+	}
+	return matching
+}
+
+// journalHasMessageRole reports whether a recorded NeMo check body carries
+// a message with the given role. The input phase sends the caller's
+// message (role user) and the output phase the answer (role assistant), so
+// a mislabelled callout cannot stand in for the real phase.
+func journalHasMessageRole(entry map[string]any, role string) bool {
+	GinkgoHelper()
+	body, _ := entry["body"].(map[string]any)
+	messages, _ := body["messages"].([]any)
+	for _, message := range messages {
+		if typed, ok := message.(map[string]any); ok {
+			if value, _ := typed["role"].(string); value == role {
+				return true
+			}
+		}
+	}
+	return false
 }

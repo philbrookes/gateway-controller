@@ -283,7 +283,8 @@ make test-e2e GINKGO_FLAGS="--focus 'AI Gateway Controller filter chains'"
 ```
 
 `hack/demo-ai-gateway-filters.sh` performs the same story with plain
-kubectl — create the fixture dependencies, deploy the mocked backends,
+kubectl — create the fixture dependencies, deploy the mocked backends
+(the shared `test/e2e/testdata/mock.py` fixture the e2e suite embeds),
 apply the four Proxies, wait for readiness, print each `config.yaml` the
 controller generated, and exercise every route against its mocked upstream
 with the same request proofs (`DEMO_SKIP_REQUESTS=1` stops after the
@@ -298,7 +299,9 @@ it. Without a terminal the run takes every default silently; set
 `DEMO_ASSUME_TTY=1` to keep the prompts alive on piped stdin,
 `DEMO_CLUSTER_MODE=new|existing|current` to pick the cluster treatment up
 front, and `DEMO_CLEANUP=always|never` to decide the tidy-up without
-asking. A cluster the demo creates pulls the pinned fixture images from
+asking. The run refuses to replace a namespace that already exists when
+unattended — set `DEMO_NAMESPACE_REPLACE=1` to opt into the replacement.
+A cluster the demo creates pulls the pinned fixture images from
 their registries as its pods start, so it needs network access; to demo
 offline, pre-load the images with the snippets above and reuse a cluster
 that already has them. The curl client image only matters for the request
