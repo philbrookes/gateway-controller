@@ -23,10 +23,12 @@ Every request is also logged to stdout as one JSON line with the full
 recorded request, so pod logs double as a request journal for scenarios
 where the response body cannot carry the echo back (translated
 responses drop unknown fields). In nemo mode the journal never carries
-the bearer credential itself: record reduces the Authorization header
-to "Bearer sha256:<digest of the raw credential>", and assertions prove
-the credential's identity by comparing that digest with one computed
-from the mounted token file.
+the bearer credential itself: record reduces each Authorization field
+value to "Bearer sha256:<digest of the raw credential>", and assertions
+prove the credential's identity by comparing that digest with one
+computed from the mounted token file. Repeated header fields are
+recorded as lists rather than collapsed, so a duplicated credential
+cannot pass for a single one.
 
 Run inside a test fixture container:
 
@@ -64,16 +66,31 @@ def fingerprint_bearer(value):
 
 def record(handler, body):
     """Snapshot the inbound request: method, path, headers, parsed body.
-    Handlers whose mode redacts credentials (the nemo stand-in receives
-    the caller's live service-account token) get the Authorization header
-    reduced to its fingerprint before anything is recorded or logged."""
+    Repeated header fields are kept as a list, so a regression that
+    appends a credential instead of replacing the caller's cannot hide
+    behind last-write-wins; the consumers assert single string values
+    and fail loudly on a list. Handlers whose mode redacts credentials
+    (the nemo stand-in receives the caller's live service-account token)
+    get every Authorization value reduced to its fingerprint before
+    anything is recorded or logged."""
     headers = {}
     for key, value in handler.headers.items():
-        headers[key.lower()] = value
+        key = key.lower()
+        if key in headers:
+            existing = headers[key]
+            if isinstance(existing, list):
+                existing.append(value)
+            else:
+                headers[key] = [existing, value]
+        else:
+            headers[key] = value
     if getattr(handler, "redact_authorization", False):
         auth = headers.get("authorization")
         if auth is not None:
-            headers["authorization"] = fingerprint_bearer(auth)
+            if isinstance(auth, list):
+                headers["authorization"] = [fingerprint_bearer(v) for v in auth]
+            else:
+                headers["authorization"] = fingerprint_bearer(auth)
     parsed = None
     if body:
         try:

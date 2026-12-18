@@ -213,6 +213,10 @@ kind-up: kind ## Create a kind cluster with the manager built and deployed.
 	IMG=$(KIND_IMG) CONTAINER_ENGINE=$(CONTAINER_ENGINE) KIND=$(KIND) \
 		KIND_CLUSTER_NAME=$(KIND_CLUSTER_NAME) KIND_CONFIG=$(KIND_CONFIG) bash hack/setup-kind.sh
 
+.PHONY: print-container-engine
+print-container-engine: ## Print the container engine kind-up uses (for the demo's provider resolution).
+	@echo $(CONTAINER_ENGINE)
+
 .PHONY: kind-up-ipv6
 kind-up-ipv6: kind ## Create an IPv6-primary dual-stack kind cluster with the manager deployed.
 	$(MAKE) kind-up KIND_CLUSTER_NAME=$(KIND_CLUSTER_NAME_IPV6) KIND_CONFIG=hack/kind-config-ipv6.yaml

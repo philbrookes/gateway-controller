@@ -913,9 +913,14 @@ func routingOverlayConfigMap(namespace string) *corev1.ConfigMap {
 						"key":       "api-key",
 					},
 				},
-				"api_format":   "messages",
-				"path":         "/v1/messages",
-				"target_model": "anthropic-example-model",
+				"api_format": "messages",
+				"path":       "/v1/messages",
+				// The candidate's client-facing name is what requests
+				// select; the target model diverges from it on purpose,
+				// so the spec proves the resolver rewrites the request
+				// model to the target instead of passing the client's
+				// model through.
+				"target_model": "anthropic-example-target-model",
 				"fresh":        true,
 				"kind":         "inference_model",
 				"name":         "anthropic-example-model",
@@ -1105,7 +1110,7 @@ var _ = Describe("AI Gateway Controller filter chains", func() {
 			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
 
 			By("asserting the published configuration preserves the chain's settings")
-			filters := readChainFilters(key, "bbr")
+			filters := readChainFilters(ctx, key, "bbr")
 			expectInOrder(filters, "headers", "json_body", "llmisvc_model_provider_resolver",
 				"router", "load_balancer")
 			Expect(cfgGet(filters[0], "request_remove")).To(Equal(toAny([]string{"X-Gateway-Model-Name"})))
@@ -1156,7 +1161,7 @@ var _ = Describe("AI Gateway Controller filter chains", func() {
 			}).WithContext(ctx).WithTimeout(proxyStartupTimeout).WithPolling(proxyPollInterval).Should(Succeed())
 
 			By("asserting the published configuration preserves filter order, settings, and conditions")
-			filters := readChainFilters(key, "ipp")
+			filters := readChainFilters(ctx, key, "ipp")
 			expectInOrder(filters,
 				"headers", "request_id", "stream_usage_inject",
 				"anthropic_messages_request", "anthropic_messages_to_chat_completions",
@@ -1278,7 +1283,7 @@ var _ = Describe("AI Gateway Controller filter chains", func() {
 			anthropicPath := projectedFilePath("post-auth", namespace.Name, providerAnthropicSecret, "api-key")
 
 			By("asserting the published configuration resolves every file reference")
-			filters := readChainFilters(key, "post-auth")
+			filters := readChainFilters(ctx, key, "post-auth")
 			expectInOrder(filters,
 				"headers", "intelligent_route", "stream_usage_inject",
 				"openai_chat_completions_to_anthropic_stream", "openai_chat_completions_to_anthropic",
@@ -1329,9 +1334,9 @@ var _ = Describe("AI Gateway Controller filter chains", func() {
 			}))
 
 			By("asserting the Deployment projects each source under the chain files root")
-			expectVolumeForPath(key, overlayPath, routingOverlayName, false, routingOverlayFile)
-			expectVolumeForPath(key, openaiPath, providerOpenAISecret, true, "token")
-			expectVolumeForPath(key, anthropicPath, providerAnthropicSecret, true, "api-key")
+			expectVolumeForPath(ctx, key, overlayPath, routingOverlayName, false, routingOverlayFile)
+			expectVolumeForPath(ctx, key, openaiPath, providerOpenAISecret, true, "token")
+			expectVolumeForPath(ctx, key, anthropicPath, providerAnthropicSecret, true, "api-key")
 
 			By("checking every mounted file in the container as the runtime user")
 			checkMountedFileInPod(ctx, namespace.Name, overlayPath, overlay.Data[routingOverlayFile])
@@ -1364,7 +1369,8 @@ var _ = Describe("AI Gateway Controller filter chains", func() {
 					"x-api-key: caller-key",
 				},
 				"/v1/chat/completions",
-				`{"model":"anthropic-example-model","messages":[{"role":"user","content":"hi"}],"max_tokens":32}`)
+				`{"model":"anthropic-example-model",`+
+					`"messages":[{"role":"user","content":"hi"}],"max_tokens":32}`)
 			Expect(doc["object"]).To(Equal("chat.completion"),
 				"the Messages answer must come back translated to a Chat Completion")
 			Expect(chatMessageContent(doc)).To(Equal(mockMessagesContent),
@@ -1389,8 +1395,8 @@ var _ = Describe("AI Gateway Controller filter chains", func() {
 				"the anthropic strategy must present the provider's api key")
 			Expect(headers).NotTo(HaveKey("authorization"),
 				"the bearer strategy must not have injected for the anthropic candidate")
-			Expect(requestBody(entry)["model"]).To(Equal("anthropic-example-model"),
-				"the candidate's target model must be rewritten into the body")
+			Expect(requestBody(entry)["model"]).To(Equal("anthropic-example-target-model"),
+				"the candidate's target model must be rewritten into the body: the request named the candidate, not the target")
 			Expect(messagesContentText(entry)).To(Equal("hi"),
 				"the chat message must be translated to Messages content blocks")
 		})
@@ -1455,7 +1461,7 @@ var _ = Describe("AI Gateway Controller filter chains", func() {
 			tokenPath := serviceAccountTokenPath(nemoTokenName)
 
 			By("asserting the published configuration carries the provider and its file references")
-			filters := readChainFilters(key, "guardrails")
+			filters := readChainFilters(ctx, key, "guardrails")
 			expectInOrder(filters,
 				"headers", "request_id", "ai_operation", "ai_guardrails", "ai_guardrails",
 				"stream_usage_inject", "router", "load_balancer")
@@ -1483,12 +1489,12 @@ var _ = Describe("AI Gateway Controller filter chains", func() {
 				}))
 			}
 			expectNoFileURIs(filters)
-			Expect(readConfigDocument(key)["insecure_options"]).
+			Expect(readConfigDocument(ctx, key)["insecure_options"]).
 				To(Equal(map[string]any{"allow_private_upstreams": true}))
 
 			By("asserting the Deployment projects the CA ConfigMap and the service-account token")
-			expectVolumeForPath(key, caPath, nemoServiceCAConfigMap, false, nemoServiceCAKey)
-			expectTokenProjection(key, tokenPath)
+			expectVolumeForPath(ctx, key, caPath, nemoServiceCAConfigMap, false, nemoServiceCAKey)
+			expectTokenProjection(ctx, key, tokenPath)
 
 			By("checking the CA bundle and the caller token in the container as the runtime user")
 			checkMountedFileInPod(ctx, namespace.Name, caPath, string(caPEM))
@@ -1589,9 +1595,9 @@ func projectedFilePath(chain, namespace, source, key string) string {
 // readChainFilters reads the published configuration for the Proxy at key
 // and returns the named chain's filters as decoded documents. Fails the spec
 // on a missing publication, chain, or filters list.
-func readChainFilters(key client.ObjectKey, chain string) []map[string]any {
+func readChainFilters(ctx context.Context, key client.ObjectKey, chain string) []map[string]any {
 	GinkgoHelper()
-	doc := readConfigDocument(key)
+	doc := readConfigDocument(ctx, key)
 	chains, ok := doc["filter_chains"].([]any)
 	ExpectWithOffset(1, ok).To(BeTrue(), "published config has no filter_chains")
 	for _, raw := range chains {
@@ -1616,9 +1622,8 @@ func readChainFilters(key client.ObjectKey, chain string) []map[string]any {
 
 // readConfigDocument reads the ConfigMap the Proxy's Deployment mounts as
 // its configuration and decodes config.yaml into generic documents.
-func readConfigDocument(key client.ObjectKey) map[string]any {
+func readConfigDocument(ctx context.Context, key client.ObjectKey) map[string]any {
 	GinkgoHelper()
-	ctx := context.Background()
 	deployment := &appsv1.Deployment{}
 	ExpectWithOffset(1, k8sClient.Get(ctx, key, deployment)).To(Succeed())
 	configName := configVolumeConfigMapName(deployment)
@@ -1669,9 +1674,8 @@ func expectNoFileURIs(filters []map[string]any) {
 // a ConfigMap); dataKey is the single projected key, mounted as itself. The
 // volume's defaultMode is asserted explicitly: the controller renders 0644
 // so the runtime user can read the projection.
-func expectVolumeForPath(key client.ObjectKey, file, source string, secret bool, dataKey string) {
+func expectVolumeForPath(ctx context.Context, key client.ObjectKey, file, source string, secret bool, dataKey string) {
 	GinkgoHelper()
-	ctx := context.Background()
 	deployment := &appsv1.Deployment{}
 	ExpectWithOffset(1, k8sClient.Get(ctx, key, deployment)).To(Succeed())
 
@@ -1722,9 +1726,8 @@ func expectVolumeForPath(key client.ObjectKey, file, source string, secret bool,
 // service-account-token volume mounted at the token's directory, with the
 // kubelet-rotatable lifetime the reference deployment uses (mountNemoAuth:
 // expirationSeconds 3600, no audience).
-func expectTokenProjection(key client.ObjectKey, tokenPath string) {
+func expectTokenProjection(ctx context.Context, key client.ObjectKey, tokenPath string) {
 	GinkgoHelper()
-	ctx := context.Background()
 	deployment := &appsv1.Deployment{}
 	ExpectWithOffset(1, k8sClient.Get(ctx, key, deployment)).To(Succeed())
 
@@ -1775,7 +1778,7 @@ func mountedFileDigestInPod(ctx context.Context, namespace, path string) string 
 	stdout, stderr, err := execInPraxisPod(ctx, namespace, pod, "/bin/sh", "-c", script)
 	if err != nil {
 		listing := ""
-		if _, out, listErr := execInPraxisPod(ctx, namespace, pod,
+		if out, _, listErr := execInPraxisPod(ctx, namespace, pod,
 			"/bin/sh", "-c", "ls -l "+strconv.Quote(filepath.Dir(path))); listErr == nil {
 			listing = out
 		}
@@ -1899,7 +1902,7 @@ func requestThroughProxy(
 	url := fmt.Sprintf("http://%s.%s.svc.cluster.local:%d%s",
 		proxy, namespace, proxyInitialPort, path)
 	curlArgs := []string{
-		"curl", "-sS", "--max-time", "10", "--connect-timeout", "5",
+		"curl", "-sS", "--fail-with-body", "--max-time", "10", "--connect-timeout", "5",
 		"--retry", "5", "--retry-delay", "1", "--retry-all-errors", "--retry-connrefused",
 		"-X", "POST", "-H", "Content-Type: application/json",
 	}
@@ -1911,7 +1914,13 @@ func requestThroughProxy(
 
 	var document map[string]any
 	Eventually(func(gom Gomega, ctx context.Context) {
-		_, out := runCurlPod(ctx, namespace, clientImage, nil, args...)
+		// The pod must have succeeded and curl must have seen an HTTP
+		// 2xx: --fail-with-body exits nonzero on other statuses, so a
+		// proxy answering the fixture JSON with a 404 fails here with
+		// the body visible instead of passing the shape assertions.
+		phase, out := runCurlPod(ctx, namespace, clientImage, nil, args...)
+		gom.Expect(phase).To(Equal(corev1.PodSucceeded),
+			"request through %s failed: %s", proxy, out)
 		var decoded map[string]any
 		err := json.Unmarshal([]byte(out), &decoded)
 		gom.Expect(err).NotTo(HaveOccurred(),

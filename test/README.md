@@ -230,19 +230,23 @@ core proxy build, which rejects the AI Gateway filter types as unknown.
 convention. The kind node pulls the image from the registry on first use (it
 is large); to pre-load it into an existing cluster instead, pull the pinned
 digest locally, save a **tagged** archive of it, and then add the digest
-reference inside the node — a digest-saved archive leaves unnamed alias
-records that leave fixture pods in `CreateContainerError` on containerd
-(see the planning doc), while the retag lets the node resolve the pinned
-digest without a registry:
+reference inside every node that can run the fixtures — a digest-saved
+archive leaves unnamed alias records that leave fixture pods in
+`CreateContainerError` on containerd (see the planning doc), while the
+retag lets each node resolve the pinned digest without a registry. The
+snippets assume a Podman-backed kind cluster: pin the same provider for
+the `kind load` calls (`KIND_EXPERIMENTAL_PROVIDER=podman`) and use
+`docker` instead of `podman` for a Docker-backed cluster:
 
 ```console
 podman pull ghcr.io/praxis-proxy/ai@sha256:4b3083540584114588a792e2d5024d560eb54b9579ac700ee46eebb457be682e
 podman tag ghcr.io/praxis-proxy/ai@sha256:4b3083540584114588a792e2d5024d560eb54b9579ac700ee46eebb457be682e ghcr.io/praxis-proxy/ai:demo-preload
 podman save ghcr.io/praxis-proxy/ai:demo-preload -o /tmp/praxis-ai.tar
-kind load image-archive /tmp/praxis-ai.tar --name gateway-controller-dev
-podman exec gateway-controller-dev-control-plane \
-    ctr -n k8s.io images tag --force ghcr.io/praxis-proxy/ai:demo-preload \
-    ghcr.io/praxis-proxy/ai@sha256:4b3083540584114588a792e2d5024d560eb54b9579ac700ee46eebb457be682e
+KIND_EXPERIMENTAL_PROVIDER=podman kind load image-archive /tmp/praxis-ai.tar --name gateway-controller-dev
+for node in $(podman ps --format '{{.Names}}' | grep '^gateway-controller-dev-'); do
+    podman exec "$node" ctr -n k8s.io images tag --force \
+        ghcr.io/praxis-proxy/ai:demo-preload ghcr.io/praxis-proxy/ai@sha256:4b3083540584114588a792e2d5024d560eb54b9579ac700ee46eebb457be682e
+done
 ```
 
 The mocked backends run a pinned Python 3.13 Alpine image
@@ -255,10 +259,11 @@ inside the node:
 podman pull docker.io/library/python@sha256:6bc28f6cfba85a85d34966da658f646347947ed5b8d39bfc66360dc7c4ea19fd
 podman tag docker.io/library/python@sha256:6bc28f6cfba85a85d34966da658f646347947ed5b8d39bfc66360dc7c4ea19fd docker.io/library/python:demo-preload
 podman save docker.io/library/python:demo-preload -o /tmp/mock-python.tar
-kind load image-archive /tmp/mock-python.tar --name gateway-controller-dev
-podman exec gateway-controller-dev-control-plane \
-    ctr -n k8s.io images tag --force docker.io/library/python:demo-preload \
-    docker.io/library/python@sha256:6bc28f6cfba85a85d34966da658f646347947ed5b8d39bfc66360dc7c4ea19fd
+KIND_EXPERIMENTAL_PROVIDER=podman kind load image-archive /tmp/mock-python.tar --name gateway-controller-dev
+for node in $(podman ps --format '{{.Names}}' | grep '^gateway-controller-dev-'); do
+    podman exec "$node" ctr -n k8s.io images tag --force \
+        docker.io/library/python:demo-preload docker.io/library/python@sha256:6bc28f6cfba85a85d34966da658f646347947ed5b8d39bfc66360dc7c4ea19fd
+done
 ```
 
 The demo's request pass runs its curl pods on a pinned `curlimages/curl`
@@ -269,10 +274,11 @@ no registry access:
 podman pull curlimages/curl@sha256:8addc281f0ea517409209f76832b6ddc2cabc3264feb1ebbec2a2521ffad24e4
 podman tag curlimages/curl@sha256:8addc281f0ea517409209f76832b6ddc2cabc3264feb1ebbec2a2521ffad24e4 curlimages/curl:demo-preload
 podman save curlimages/curl:demo-preload -o /tmp/curl.tar
-kind load image-archive /tmp/curl.tar --name gateway-controller-dev
-podman exec gateway-controller-dev-control-plane \
-    ctr -n k8s.io images tag --force curlimages/curl:demo-preload \
-    curlimages/curl@sha256:8addc281f0ea517409209f76832b6ddc2cabc3264feb1ebbec2a2521ffad24e4
+KIND_EXPERIMENTAL_PROVIDER=podman kind load image-archive /tmp/curl.tar --name gateway-controller-dev
+for node in $(podman ps --format '{{.Names}}' | grep '^gateway-controller-dev-'); do
+    podman exec "$node" ctr -n k8s.io images tag --force \
+        curlimages/curl:demo-preload curlimages/curl@sha256:8addc281f0ea517409209f76832b6ddc2cabc3264feb1ebbec2a2521ffad24e4
+done
 ```
 
 Run the scenario alone:

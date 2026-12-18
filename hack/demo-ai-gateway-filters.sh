@@ -186,6 +186,7 @@ esac
 
 workdir="$(mktemp -d)"
 cluster_created=0
+cluster_node_id=""
 demo_complete=0
 proxy_pid=""
 # On an early exit the teardown offer at the end never runs, so say so:
@@ -208,57 +209,130 @@ trap cleanup_on_exit EXIT
 # can hit a successor namespace that a parallel run created under the same
 # name after this run's own namespace went away; kubectl delete has no UID
 # flag, so the precondition travels through the raw API behind kubectl
-# proxy, with python3 as the HTTP client.
+# proxy. The proxy listens on a Unix socket inside a private mktemp
+# directory — a loopback TCP port would let every local user send requests
+# with this run's kubeconfig credentials — and the DELETE client speaks to
+# that socket directly, so a configured http_proxy cannot intercept the
+# request.
 delete_demo_namespace() {
-    local ns="$1" uid="$2" log pid port rc=0
+    local ns="$1" uid="$2" sockdir socket log pid rc=0 current waited
     if [[ -z "$uid" ]]; then
         echo "refusing to delete namespace '$ns' without its UID" >&2
         return 1
     fi
+    sockdir="$(mktemp -d)" # mode 0700: only this user can reach the socket
+    socket="$sockdir/kube.sock"
     log="$(mktemp)"
-    kubectl proxy --port=0 >"$log" 2>/dev/null &
+    # Launch the proxy with exec from a background subshell, so $! is the
+    # proxy process itself: backgrounding the kubectl wrapper function (or
+    # a `command kubectl` invocation) can leave $! pointing at a subshell,
+    # and kill would then orphan the proxy behind it.
+    kubectl_bin="$(command -v kubectl)"
+    if [[ -n "$KCONTEXT" ]]; then
+        ( exec "$kubectl_bin" --context "$KCONTEXT" proxy --unix-socket="$socket" ) >"$log" 2>/dev/null &
+    else
+        ( exec "$kubectl_bin" proxy --unix-socket="$socket" ) >"$log" 2>/dev/null &
+    fi
     pid=$!
     proxy_pid="$pid" # reaped by the EXIT trap if this function is interrupted
-    port=""
+    # Wait for the socket to appear rather than parsing the proxy's log
+    # line, whose shape differs between TCP and Unix modes.
     for _ in {1..50}; do
-        port="$(sed -n 's/.*on 127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' "$log")"
-        [[ -n "$port" ]] && break
+        [[ -S "$socket" ]] && break
+        kill -0 "$pid" 2>/dev/null || break
         sleep 0.1
     done
-    if [[ -z "$port" ]]; then
+    if [[ ! -S "$socket" ]]; then
         echo "could not start kubectl proxy for the preconditioned delete" >&2
         kill "$pid" 2>/dev/null || true
-        rm -f "$log"
+        wait "$pid" 2>/dev/null || true
+        proxy_pid=""
+        rm -rf "$sockdir" "$log"
         return 1
     fi
-    python3 - "$port" "$ns" "$uid" <<'PY' || rc=$?
-import json, sys, urllib.request, urllib.error
+    python3 - "$socket" "$ns" "$uid" <<'PY' || rc=$?
+import http.client, json, socket, sys
 
-port, ns, uid = sys.argv[1], sys.argv[2], sys.argv[3]
-req = urllib.request.Request(
-    "http://127.0.0.1:%s/api/v1/namespaces/%s" % (port, ns),
-    method="DELETE",
-    data=json.dumps({
+sock_path, ns, uid = sys.argv[1], sys.argv[2], sys.argv[3]
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTP over the proxy's Unix socket: no TCP port to share with
+    other local users, and no environment proxy can intercept it."""
+
+    def __init__(self, path):
+        super().__init__("localhost", timeout=30)
+        self._path = path
+
+    def connect(self):
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.connect(self._path)
+        self.sock = conn
+
+
+conn = UnixHTTPConnection(sock_path)
+conn.request(
+    "DELETE",
+    "/api/v1/namespaces/%s" % ns,
+    body=json.dumps({
         "apiVersion": "v1",
         "kind": "DeleteOptions",
         "preconditions": {"uid": uid},
-    }).encode(),
+    }),
     headers={"Content-Type": "application/json"},
 )
-try:
-    urllib.request.urlopen(req, timeout=30)
-except urllib.error.HTTPError as err:
+resp = conn.getresponse()
+payload = resp.read().decode(errors="replace")
+conn.close()
+if not 200 <= resp.status < 300:
     sys.exit("namespace delete rejected (HTTP %d): %s"
-             % (err.code, err.read().decode(errors="replace")))
+             % (resp.status, payload))
 PY
     kill "$pid" 2>/dev/null || true
-    rm -f "$log"
+    wait "$pid" 2>/dev/null || true
+    proxy_pid=""
+    rm -rf "$sockdir" "$log"
     if ((rc != 0)); then
         return "$rc"
     fi
     # The API delete is asynchronous; wait out the termination the way
-    # `kubectl delete --wait=true` would have.
-    kubectl wait --for=delete "namespace/$ns" --timeout="$WAIT_TIMEOUT"
+    # `kubectl delete --wait=true` would have — but by identity, not
+    # name: a successor namespace created under the same name must not
+    # restart (and eventually time out) the wait.
+    waited=0
+    while ((waited < ${WAIT_TIMEOUT%s})); do
+        if ! current="$(kubectl get namespace "$ns" \
+                --ignore-not-found -o jsonpath='{.metadata.uid}' 2>/dev/null)"; then
+            echo "could not check whether namespace '$ns' is gone" >&2
+            return 1
+        fi
+        if [[ -z "$current" || "$current" != "$uid" ]]; then
+            return 0
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    echo "namespace '$ns' did not disappear within $WAIT_TIMEOUT" >&2
+    return 1
+}
+
+# verify_namespace NS UID — abort when the namespace no longer carries UID:
+# a parallel run that replaced it mid-walkthrough must not receive this
+# run's fixture writes. Each check bounds (it cannot eliminate) the
+# check-then-act race, and every deployment step re-verifies.
+verify_namespace() {
+    local ns="$1" uid="$2" current
+    if ! current="$(kubectl get namespace "$ns" \
+            --ignore-not-found -o jsonpath='{.metadata.uid}' 2>/dev/null)" \
+        || [[ -z "$current" ]]; then
+        echo "namespace '$ns' disappeared mid-run; refusing to continue" >&2
+        return 1
+    fi
+    if [[ "$current" != "$uid" ]]; then
+        echo "namespace '$ns' was replaced mid-run (UID changed from the one" >&2
+        echo "this run created); refusing to continue" >&2
+        return 1
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -289,7 +363,18 @@ say "First, a Kubernetes cluster with the gateway-controller manager running."
 # cluster without a context cannot be used without regenerating one.
 kind_clusters=()
 if command -v kind >/dev/null 2>&1; then
-    kind_provider="${KIND_EXPERIMENTAL_PROVIDER:-$(basename "$(command -v podman || command -v docker || echo unknown)")}"
+    # Resolve the provider exactly as `make kind-up` does — the same
+    # engine must serve discovery, creation, and teardown, or a
+    # CONTAINER_ENGINE the demo cannot see makes it list clusters from
+    # the wrong provider and reject a live cluster as absent. An explicit
+    # KIND_EXPERIMENTAL_PROVIDER stays the override.
+    if [[ -n "${KIND_EXPERIMENTAL_PROVIDER:-}" ]]; then
+        kind_provider="$KIND_EXPERIMENTAL_PROVIDER"
+    else
+        kind_provider="$(basename "$(cd "$repo_root" \
+            && make -s --no-print-directory print-container-engine 2>/dev/null \
+            || command -v podman || command -v docker || echo unknown)")"
+    fi
     mapfile -t kind_clusters < <(
         KIND_EXPERIMENTAL_PROVIDER="$kind_provider" kind get clusters 2>/dev/null)
 fi
@@ -302,15 +387,37 @@ have_kind_cluster() {
     done
     return 1
 }
+
+# cluster_control_plane_id NAME — the provider container ID of the
+# cluster's control-plane node: the instance identity of the cluster,
+# which a replacement cluster created under the same name cannot inherit.
+cluster_control_plane_id() {
+    local engine
+    engine="$(command -v "${kind_provider:-}" 2>/dev/null)" || return 1
+    "$engine" ps --format '{{.ID}} {{.Names}}' 2>/dev/null \
+        | awk -v n="$1-control-plane" '$2 == n {print $1}'
+}
+
+# The default reuse candidate must be both live (kind lists it) and
+# usable (a kubeconfig context exists for it): a stale context must not
+# be the default while a live, contextualized cluster sits unused, and a
+# live cluster without a context cannot be reached at all.
 preferred_existing=""
 if ((${#kubeconfig_kind_names[@]})); then
-    preferred_existing="${kubeconfig_kind_names[0]}"
     for name in "${kubeconfig_kind_names[@]}"; do
-        if [[ "$name" == "gateway-controller-dev" ]]; then
+        if ! have_kind_cluster "$name"; then
+            continue
+        fi
+        if [[ -z "$preferred_existing" ]]; then
             preferred_existing="$name"
         fi
+        if [[ "$name" == "gateway-controller-dev" ]]; then
+            preferred_existing="$name"
+            break
+        fi
     done
-elif ((${#kind_clusters[@]})); then
+fi
+if [[ -z "$preferred_existing" ]] && ((${#kind_clusters[@]})); then
     preferred_existing="${kind_clusters[0]}"
 fi
 
@@ -340,26 +447,45 @@ case "$CLUSTER_MODE" in
     new)
         ask CLUSTER_NAME "Name for the kind cluster to create" \
             "${CLUSTER_NAME:-gateway-controller-demo}"
+        cluster_preexisting=0
         if have_kind_cluster "$CLUSTER_NAME"; then
+            cluster_preexisting=1
             note "a kind cluster named '$CLUSTER_NAME' already exists, so this run"
             note "reuses it — and will not offer to delete it at the end"
         fi
-        say "Creating the cluster and deploying the controller onto it:"
-        say "make kind-up builds the manager from this checkout, creates the"
-        say "kind cluster, installs MetalLB, and waits for the rollout. This"
-        say "takes a few minutes ..."
-        # setup-kind.sh reports whether it created the cluster or reused an
-        # existing one (KIND_CLUSTER_CREATED=0|1). Trust that marker over
-        # the inventory snapshot above: another invocation can create the
-        # cluster between the snapshot and this call, and only a cluster
-        # this run is confirmed to have created may be deleted at the end.
-        # A missing marker means the run deletes nothing.
-        kind_up_log="$(mktemp)"
-        (cd "$repo_root" && make kind-up KIND_CLUSTER_NAME="$CLUSTER_NAME") </dev/null 2>&1 | tee "$kind_up_log"
-        cluster_created="$(sed -n 's/^KIND_CLUSTER_CREATED=\([01]\)$/\1/p' "$kind_up_log" | tail -n 1)"
-        cluster_created="${cluster_created:-0}"
-        rm -f "$kind_up_log"
-        KCONTEXT="kind-$CLUSTER_NAME"
+        if ((cluster_preexisting)); then
+            # Reusing a pre-existing cluster must not silently become a
+            # cluster-wide rollout: make kind-up reapplies MetalLB,
+            # reconfigures kube-proxy, and (re)deploys the manager. The
+            # manager check below decides what happens next; with a
+            # manager already running, this run deploys nothing
+            # cluster-wide.
+            KCONTEXT="kind-$CLUSTER_NAME"
+        else
+            say "Creating the cluster and deploying the controller onto it:"
+            say "make kind-up builds the manager from this checkout, creates the"
+            say "kind cluster, installs MetalLB, and waits for the rollout. This"
+            say "takes a few minutes ..."
+            # setup-kind.sh reports whether it created the cluster or reused
+            # an existing one (KIND_CLUSTER_CREATED=0|1). Trust that marker
+            # over the inventory snapshot above: another invocation can
+            # create the cluster between the snapshot and this call, and
+            # only a cluster this run is confirmed to have created may be
+            # deleted at the end. A missing marker means the run deletes
+            # nothing.
+            kind_up_log="$(mktemp)"
+            (cd "$repo_root" && make kind-up KIND_CLUSTER_NAME="$CLUSTER_NAME") </dev/null 2>&1 | tee "$kind_up_log"
+            cluster_created="$(sed -n 's/^KIND_CLUSTER_CREATED=\([01]\)$/\1/p' "$kind_up_log" | tail -n 1)"
+            cluster_created="${cluster_created:-0}"
+            rm -f "$kind_up_log"
+            if ((cluster_created)); then
+                # The instance identity the teardown binding checks: a
+                # replacement cluster another invocation creates under
+                # the same name carries a different node container.
+                cluster_node_id="$(cluster_control_plane_id "$CLUSTER_NAME")" || true
+            fi
+            KCONTEXT="kind-$CLUSTER_NAME"
+        fi
         ;;
     existing)
         if ((!${#kind_clusters[@]})); then
@@ -401,7 +527,22 @@ if ! kubectl -n gateway-controller-system get deployment \
         echo "cluster of its own (DEMO_CLUSTER_MODE=new)" >&2
         exit 1
     fi
-    if ! ask_yesno "No gateway-controller manager on '$CLUSTER_NAME' yet; deploy it now (make kind-up)" yes; then
+    if ((cluster_created)); then
+        # This run created the cluster, so retrying the rollout continues
+        # this run's own creation; the kind-up deployment failed midway.
+        say "No gateway-controller manager on '$CLUSTER_NAME' yet;"
+        say "redeploying it (make kind-up) ..."
+    elif ! is_interactive; then
+        # make kind-up mutates the whole cluster — MetalLB, kube-proxy,
+        # the manager — so an unattended run must not roll that out onto
+        # a cluster it did not create; the interactive prompt below is
+        # the consent.
+        echo "no gateway-controller manager on '$CLUSTER_NAME'; an unattended run" >&2
+        echo "will not deploy onto a cluster it did not create. Run 'make kind-up" >&2
+        echo "KIND_CLUSTER_NAME=$CLUSTER_NAME' by hand, or let the demo create a" >&2
+        echo "cluster of its own (DEMO_CLUSTER_MODE=new)" >&2
+        exit 1
+    elif ! ask_yesno "No gateway-controller manager on '$CLUSTER_NAME' yet; deploy it now (make kind-up)" yes; then
         echo "deploy the manager first (make kind-up), then rerun the demo" >&2
         exit 1
     fi
@@ -435,6 +576,14 @@ ask IMAGE "Praxis data-plane image" "$IMAGE"
 ask MOCK_IMAGE "Image for the mocked upstream backends" "$MOCK_IMAGE"
 ask CLIENT_IMAGE "Image for the demo curl client" "$CLIENT_IMAGE"
 ask WAIT_TIMEOUT "How long to wait for proxies to become Ready" "$WAIT_TIMEOUT"
+# Plain seconds with an optional s: the namespace-delete wait parses the
+# number out of this value, and every kubectl wait takes the same form.
+case "${WAIT_TIMEOUT%s}" in
+    '' | *[!0-9]*)
+        echo "DEMO_WAIT_TIMEOUT must be a number of seconds, e.g. 240s" >&2
+        exit 2
+        ;;
+esac
 run_requests=1
 if [[ "${DEMO_SKIP_REQUESTS:-0}" == "1" ]]; then
     run_requests=0
@@ -491,6 +640,11 @@ if kubectl get namespace "$NS" >/dev/null 2>&1; then
     fi
 fi
 created_ns_uid="$(kubectl create namespace "$NS" -o jsonpath='{.metadata.uid}')"
+
+# From here on, every deployment step first re-verifies the namespace still
+# carries the UID this run created: a parallel run that replaces the
+# namespace mid-walkthrough must not receive this run's fixture writes.
+verify_namespace "$NS" "$created_ns_uid"
 
 step "Fixture dependencies"
 say "Creating the demo's supporting objects: provider credentials, the routing"
@@ -553,7 +707,11 @@ overlay = {
             },
             "api_format": "messages",
             "path": "/v1/messages",
-            "target_model": "anthropic-example-model",
+            # The candidate's client-facing name is what requests select;
+            # the target model diverges from it on purpose, so the demo
+            # proves the resolver rewrites the request model to the
+            # target instead of passing the client's model through.
+            "target_model": "anthropic-example-target-model",
             "fresh": True,
             "kind": "inference_model",
             "name": "anthropic-example-model",
@@ -749,6 +907,7 @@ say "request; the TLS NeMo stand-in passes every guardrail check. Both keep a"
 say "JSON journal in their pod logs — the proofs later read that journal back."
 pause_demo
 
+verify_namespace "$NS" "$created_ns_uid"
 sed -e "s|__MOCK_IMAGE__|$MOCK_IMAGE|g" "$mock_manifest" \
     | kubectl apply -n "$NS" -f -
 
@@ -1237,6 +1396,7 @@ pause_demo
 
 sed -e "s/__NS__/$NS/g" -e "s|__IMAGE__|$IMAGE|g" "$manifest" > "$final_manifest"
 
+verify_namespace "$NS" "$created_ns_uid"
 kubectl apply -n "$NS" -f "$final_manifest"
 
 echo
@@ -1294,6 +1454,7 @@ done
 # ---------------------------------------------------------------------------
 
 if ((run_requests)); then
+    verify_namespace "$NS" "$created_ns_uid"
     step "Live traffic: one request through every route"
     say "A throwaway curl pod sends one request per route through the proxy"
     say "Service into its mocked upstream. The proof after each call asserts"
@@ -1314,17 +1475,23 @@ if ((run_requests)); then
     # The pod is created detached, waited on, and read back through pods/log
     # so the capture stays clean under kubectl's attach fallbacks. Retries
     # absorb the window where the proxy Service's endpoints are still being
-    # programmed right after rollout. The pod is left behind Completed; the
-    # namespace is the demo's unit of cleanup.
+    # programmed right after rollout — and the answer lands in a file inside
+    # the pod, printed only after curl succeeds, because a failed attempt
+    # that had already written part of its body to stdout would leave those
+    # bytes in front of the retry's answer. The pod is left behind
+    # Completed; the namespace is the demo's unit of cleanup.
     proxy_request() {
         local label="$1" name
         shift
         name="demo-curl-$RANDOM-$RANDOM"
+        # $@ in the script below expands inside the pod's sh, not here.
+        # shellcheck disable=SC2016
         kubectl -n "$NS" run "$name" --restart=Never \
             --image="$CLIENT_IMAGE" --command -- \
-            curl -sS --fail-with-body --max-time 10 --connect-timeout 5 \
-            --retry 5 --retry-delay 1 --retry-all-errors --retry-connrefused \
-            "$@" >/dev/null
+            sh -c 'curl -sS --fail-with-body --max-time 10 --connect-timeout 5 \
+                --retry 5 --retry-delay 1 --retry-all-errors --retry-connrefused \
+                --output /tmp/response.json "$@"; rc=$?; cat /tmp/response.json; exit $rc' \
+            -- "$@" >/dev/null
         if ! kubectl -n "$NS" wait --timeout=90s \
             --for=jsonpath='{.status.phase}'=Succeeded pod "$name" >/dev/null; then
             echo "request through the proxy did not complete" >&2
@@ -1481,9 +1648,10 @@ assert headers.get("x-api-key") == "sk-ant-fixture-key", \
     "the anthropic candidate must present its provider api key: %r" % headers
 assert "authorization" not in headers, \
     "the caller bearer credential must not reach the upstream: %r" % headers
-assert entry["body"]["model"] == "anthropic-example-model", entry["body"]
-print("OK: the anthropic candidate presented its provider api key, and the")
-print("   caller credential never reached the upstream")
+assert entry["body"]["model"] == "anthropic-example-target-model", entry["body"]
+print("OK: the anthropic candidate presented its provider api key, rewrote the")
+print("   request to its target model, and the caller credential never")
+print("   reached the upstream")
 print(json.dumps(entry, indent=2))
 PY
 
@@ -1635,8 +1803,23 @@ else
 fi
 if [[ "$CLUSTER_MODE" != "current" ]]; then
     if ((delete_cluster)); then
-        say "Deleting kind cluster $CLUSTER_NAME (make kind-down) ..."
-        (cd "$repo_root" && make kind-down KIND_CLUSTER_NAME="$CLUSTER_NAME") </dev/null
+        # Teardown is bound to the cluster instance this run created, not
+        # just its name: the creation marker says this run built a cluster
+        # with this name, not that the name still refers to that cluster.
+        # A replacement created under the same name by another invocation
+        # carries a different control-plane node container; refuse to
+        # delete what this run did not create.
+        current_node_id="$(cluster_control_plane_id "$CLUSTER_NAME")"
+        if [[ -n "$cluster_node_id" && "$current_node_id" == "$cluster_node_id" ]]; then
+            say "Deleting kind cluster $CLUSTER_NAME (make kind-down) ..."
+            (cd "$repo_root" && make kind-down KIND_CLUSTER_NAME="$CLUSTER_NAME") </dev/null
+        else
+            say "Kind cluster $CLUSTER_NAME no longer looks like the cluster this"
+            say "run created (the control-plane node container changed or could"
+            say "not be identified); leaving it untouched. To remove it by hand"
+            say "after checking:"
+            say "  make kind-down KIND_CLUSTER_NAME=$CLUSTER_NAME"
+        fi
     elif ((cluster_created)); then
         say "Kind cluster $CLUSTER_NAME was kept (this run created it); to remove"
         say "it by hand:"

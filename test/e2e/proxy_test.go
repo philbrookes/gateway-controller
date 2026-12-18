@@ -835,8 +835,12 @@ func dumpProxyDiagnostics(ctx context.Context, namespace string) {
 	// restart counts. The fixture scenarios that assert mounted files
 	// (issue #94) fail through these events when a projection never
 	// reaches the kubelet, so capture them before the pod loop, which
-	// returns early.
-	events, err := coreClient.Events(namespace).List(diagnosticCtx, metav1.ListOptions{})
+	// returns early. The event list runs on its own short budget: a
+	// stalled list must not consume the deadline the startup and tail
+	// log reads below still need.
+	eventCtx, eventCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer eventCancel()
+	events, err := coreClient.Events(namespace).List(eventCtx, metav1.ListOptions{})
 	if err != nil {
 		GinkgoWriter.Printf("Proxy diagnostics: list events: %v\n", err)
 	} else {
