@@ -60,6 +60,11 @@
 
 set -euo pipefail
 
+# The JSON proofs lean on `assert`; under PYTHONOPTIMIZE the interpreter
+# strips those, and the demo could report success for a wrong answer.
+# Scrub it for every proof this script runs.
+unset PYTHONOPTIMIZE
+
 # ---------------------------------------------------------------------------
 # Guided-walkthrough scaffolding: narration helpers, prompts with defaults,
 # pauses, cluster selection, and a kubectl wrapper that aims every call at
@@ -172,17 +177,79 @@ esac
 workdir="$(mktemp -d)"
 cluster_created=0
 demo_complete=0
+proxy_pid=""
 # On an early exit the teardown offer at the end never runs, so say so:
 # everything already deployed stays behind for inspection.
 cleanup_on_exit() {
     local rc=$?
     rm -rf "$workdir"
+    if [[ -n "$proxy_pid" ]]; then
+        kill "$proxy_pid" 2>/dev/null || true
+    fi
     if ((rc != 0 && demo_complete == 0)); then
         note "the demo stopped early; whatever it had deployed is left in place"
         note "for inspection (namespace '${NS}', cluster '${CLUSTER_NAME:-current}')."
     fi
 }
 trap cleanup_on_exit EXIT
+
+# delete_demo_namespace NS UID — delete the namespace only while it still
+# carries UID, via a server-side deletion precondition. A name-only delete
+# can hit a successor namespace that a parallel run created under the same
+# name after this run's own namespace went away; kubectl delete has no UID
+# flag, so the precondition travels through the raw API behind kubectl
+# proxy, with python3 as the HTTP client.
+delete_demo_namespace() {
+    local ns="$1" uid="$2" log pid port rc=0
+    if [[ -z "$uid" ]]; then
+        echo "refusing to delete namespace '$ns' without its UID" >&2
+        return 1
+    fi
+    log="$(mktemp)"
+    kubectl proxy --port=0 >"$log" 2>/dev/null &
+    pid=$!
+    proxy_pid="$pid" # reaped by the EXIT trap if this function is interrupted
+    port=""
+    for _ in {1..50}; do
+        port="$(sed -n 's/.*on 127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' "$log")"
+        [[ -n "$port" ]] && break
+        sleep 0.1
+    done
+    if [[ -z "$port" ]]; then
+        echo "could not start kubectl proxy for the preconditioned delete" >&2
+        kill "$pid" 2>/dev/null || true
+        rm -f "$log"
+        return 1
+    fi
+    python3 - "$port" "$ns" "$uid" <<'PY' || rc=$?
+import json, sys, urllib.request, urllib.error
+
+port, ns, uid = sys.argv[1], sys.argv[2], sys.argv[3]
+req = urllib.request.Request(
+    "http://127.0.0.1:%s/api/v1/namespaces/%s" % (port, ns),
+    method="DELETE",
+    data=json.dumps({
+        "apiVersion": "v1",
+        "kind": "DeleteOptions",
+        "preconditions": {"uid": uid},
+    }).encode(),
+    headers={"Content-Type": "application/json"},
+)
+try:
+    urllib.request.urlopen(req, timeout=30)
+except urllib.error.HTTPError as err:
+    sys.exit("namespace delete rejected (HTTP %d): %s"
+             % (err.code, err.read().decode(errors="replace")))
+PY
+    kill "$pid" 2>/dev/null || true
+    rm -f "$log"
+    if ((rc != 0)); then
+        return "$rc"
+    fi
+    # The API delete is asynchronous; wait out the termination the way
+    # `kubectl delete --wait=true` would have.
+    kubectl wait --for=delete "namespace/$ns" --timeout="$WAIT_TIMEOUT"
+}
 
 # ---------------------------------------------------------------------------
 # The walkthrough.
@@ -204,8 +271,20 @@ pause_demo
 step "Cluster"
 say "First, a Kubernetes cluster with the gateway-controller manager running."
 
+# The cluster inventory comes from kind itself, not the kubeconfig: a kind
+# cluster whose `kind-<name>` context is missing still exists, and treating
+# it as absent would let a `new`-mode run claim to have created — and later
+# offer to delete — a cluster that `make kind-up` actually reused. The
+# kubeconfig contexts still pick the default cluster name, because a
+# cluster without a context cannot be used without regenerating one.
 kind_clusters=()
-mapfile -t kind_clusters < <(kubectl config get-contexts -o name | sed -n 's/^kind-//p')
+if command -v kind >/dev/null 2>&1; then
+    kind_provider="${KIND_EXPERIMENTAL_PROVIDER:-$(basename "$(command -v podman || command -v docker || echo unknown)")}"
+    mapfile -t kind_clusters < <(
+        KIND_EXPERIMENTAL_PROVIDER="$kind_provider" kind get clusters 2>/dev/null)
+fi
+kubeconfig_kind_names=()
+mapfile -t kubeconfig_kind_names < <(kubectl config get-contexts -o name | sed -n 's/^kind-//p')
 have_kind_cluster() {
     local candidate="$1" name
     for name in "${kind_clusters[@]}"; do
@@ -214,13 +293,15 @@ have_kind_cluster() {
     return 1
 }
 preferred_existing=""
-if ((${#kind_clusters[@]})); then
-    preferred_existing="${kind_clusters[0]}"
-    for name in "${kind_clusters[@]}"; do
+if ((${#kubeconfig_kind_names[@]})); then
+    preferred_existing="${kubeconfig_kind_names[0]}"
+    for name in "${kubeconfig_kind_names[@]}"; do
         if [[ "$name" == "gateway-controller-dev" ]]; then
             preferred_existing="$name"
         fi
     done
+elif ((${#kind_clusters[@]})); then
+    preferred_existing="${kind_clusters[0]}"
 fi
 
 case "$CLUSTER_MODE" in
@@ -264,13 +345,13 @@ case "$CLUSTER_MODE" in
         ;;
     existing)
         if ((!${#kind_clusters[@]})); then
-            echo "no kind clusters in the kubeconfig; run with DEMO_CLUSTER_MODE=new" >&2
+            echo "kind lists no clusters; run with DEMO_CLUSTER_MODE=new" >&2
             echo "to create one, or DEMO_CLUSTER_MODE=current to use the current context" >&2
             exit 2
         fi
         ask CLUSTER_NAME "kind cluster to use" "${CLUSTER_NAME:-$preferred_existing}"
         if ! have_kind_cluster "$CLUSTER_NAME"; then
-            echo "no kind cluster named '$CLUSTER_NAME' in the kubeconfig" >&2
+            echo "kind lists no cluster named '$CLUSTER_NAME'" >&2
             exit 2
         fi
         say "Reusing the existing kind cluster '$CLUSTER_NAME' (the demo never"
@@ -360,17 +441,22 @@ else
     say "  live traffic:   skipped (config dump only)"
 fi
 
+created_ns_uid=""
 if kubectl get namespace "$NS" >/dev/null 2>&1; then
+    # Bind the replacement delete to the UID just shown for confirmation:
+    # if another run swaps the namespace out from under this one before the
+    # delete lands, the precondition fails instead of taking its successor.
+    existing_ns_uid="$(kubectl get namespace "$NS" -o jsonpath='{.metadata.uid}')"
     if ask_yesno "Namespace '$NS' already exists; delete and recreate it" yes; then
         say "Deleting namespace $NS (waiting for it to disappear) ..."
-        kubectl delete namespace "$NS" --wait=true
+        delete_demo_namespace "$NS" "$existing_ns_uid"
     else
         echo "leaving the existing namespace '$NS' untouched; rerun the demo" >&2
         echo "with DEMO_NAMESPACE=<something fresh> or delete it by hand first" >&2
         exit 1
     fi
 fi
-kubectl create namespace "$NS"
+created_ns_uid="$(kubectl create namespace "$NS" -o jsonpath='{.metadata.uid}')"
 
 step "Fixture dependencies"
 say "Creating the demo's supporting objects: provider credentials, the routing"
@@ -1384,7 +1470,7 @@ if ((run_requests)); then
         name="demo-curl-$RANDOM-$RANDOM"
         kubectl -n "$NS" run "$name" --restart=Never \
             --image="$CLIENT_IMAGE" --command -- \
-            curl -sS --max-time 10 --connect-timeout 5 \
+            curl -sS --fail-with-body --max-time 10 --connect-timeout 5 \
             --retry 5 --retry-delay 1 --retry-all-errors --retry-connrefused \
             "$@" >/dev/null
         if ! kubectl -n "$NS" wait --timeout=90s \
@@ -1669,9 +1755,14 @@ if [[ -n "$KCONTEXT" ]]; then
     namespace_hint="kubectl --context $KCONTEXT"
 fi
 
+ns_delete_rc=0
 if ((delete_namespace)); then
     say "Deleting namespace $NS ..."
-    kubectl delete namespace "$NS" --wait=true
+    delete_demo_namespace "$NS" "$created_ns_uid" || ns_delete_rc=$?
+    if ((ns_delete_rc != 0)); then
+        note "namespace '$NS' could not be deleted (exit $ns_delete_rc);"
+        note "continuing with the cluster teardown"
+    fi
 else
     say "Namespace $NS was kept; to remove it by hand:"
     say "  $namespace_hint delete namespace $NS"
@@ -1688,6 +1779,9 @@ if [[ "$CLUSTER_MODE" != "current" ]]; then
         say "Kind cluster $CLUSTER_NAME predates this demo, so it was left"
         say "untouched."
     fi
+fi
+if ((ns_delete_rc != 0)); then
+    exit "$ns_delete_rc"
 fi
 say
 done_line "End of demo — thanks for watching."

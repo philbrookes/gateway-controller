@@ -247,14 +247,17 @@ podman exec gateway-controller-dev-control-plane \
 
 The mocked backends run a pinned Python 3.13 Alpine image
 (`mockImageDigest` in the test file; `E2E_MOCK_IMAGE` overrides it, and
-`make test-e2e` sets it). Pre-load it the same way, then tag the digest
-repository so kubelet image pulls by digest resolve locally:
+`make test-e2e` sets it). Pre-load it the same way — pull the pinned
+digest, save a **tagged** archive of it, and add the digest reference
+inside the node:
 
 ```console
-podman save docker.io/library/python:3.13-alpine -o /tmp/mock-python.tar
+podman pull docker.io/library/python@sha256:6bc28f6cfba85a85d34966da658f646347947ed5b8d39bfc66360dc7c4ea19fd
+podman tag docker.io/library/python@sha256:6bc28f6cfba85a85d34966da658f646347947ed5b8d39bfc66360dc7c4ea19fd docker.io/library/python:demo-preload
+podman save docker.io/library/python:demo-preload -o /tmp/mock-python.tar
 kind load image-archive /tmp/mock-python.tar --name gateway-controller-dev
 podman exec gateway-controller-dev-control-plane \
-    ctr -n k8s.io images tag --force docker.io/library/python:3.13-alpine \
+    ctr -n k8s.io images tag --force docker.io/library/python:demo-preload \
     docker.io/library/python@sha256:6bc28f6cfba85a85d34966da658f646347947ed5b8d39bfc66360dc7c4ea19fd
 ```
 
